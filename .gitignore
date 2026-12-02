@@ -1,0 +1,6 @@
+/.venv/
+__pycache__/
+/data/
+/crop_full.png
+/crop_out.png
+/phase1-latency.txt
