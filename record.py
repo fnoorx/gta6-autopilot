@@ -24,7 +24,7 @@ import sys
 import time
 from datetime import datetime
 
-# Let SDL read the controller while chiaki-ng (not this console) has focus.
+# Allow SDL/pygame to keep reading the DualSense while chiaki-ng has OS focus.
 os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
 
@@ -37,25 +37,29 @@ from capture import Grabber, client_region, find_window, pressed
 
 # ---------------- config ----------------
 WINDOW_TITLE = "chiaki"          # substring of the stream window title (case-insensitive)
-HZ = 20                          # match the rate the model will drive at
-OUT_W, OUT_H = 200, 66           # PilotNet input size
-CROP = (0.35, 0.80, 0.12, 0.88)  # top, bottom, left, right as fractions of the window
+HZ = 20                          # sample rate; matches the 20 Hz driving control loop
+OUT_W, OUT_H = 200, 66           # PilotNet-style compact input size for behavior cloning
+CROP = (0.35, 0.80, 0.12, 0.88)  # top, bottom, left, right fractions (removes sky/hood/edges)
 AXIS_STEER, AXIS_BRAKE, AXIS_THROTTLE = 0, 4, 5  # left stick X, L2, R2 (verify with --probe)
 DATA_DIR = "data"
-FLUSH_EVERY = 100                # frames buffered in RAM before writing to disk
-MIN_EPISODE_S = 2                # shorter episodes are dropped automatically
+FLUSH_EVERY = 100                # buffer N frames in RAM before writing a chunk to disk
+MIN_EPISODE_S = 2                # shorter episodes are auto-deleted as accidental taps
 
 VK_F9, VK_F10, VK_F12 = 0x78, 0x79, 0x7B
 
+
 def preprocess(frame):
+    """Crop the forward road region and downscale to (OUT_W, OUT_H) RGB for training."""
     h, w = frame.shape[:2]
     t, b, l, r = CROP
     crop = frame[int(t * h):int(b * h), int(l * w):int(r * w)]
+    # INTER_AREA averages pixels cleanly when shrinking, avoiding jagged aliasing artifacts.
     return cv2.resize(crop, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
 
 
 # ---------------- controller + hotkeys ----------------
 def open_joystick(idx):
+    """Initialize pygame's joystick subsystem and open the physical controller at index `idx`."""
     pygame.init()
     pygame.joystick.init()
     n = pygame.joystick.get_count()
@@ -70,10 +74,12 @@ def open_joystick(idx):
 
 
 def trigger(v):
-    return (v + 1) / 2  # SDL triggers: -1 released .. +1 fully pressed
+    """Convert an SDL trigger axis from [-1..+1] (rest..full press) to [0..1]."""
+    return (v + 1) / 2
 
 
 def read_controls(js):
+    """Poll SDL events and return [steer, throttle, brake] as a float32 NumPy vector."""
     pygame.event.pump()
     return np.array([js.get_axis(AXIS_STEER),
                      trigger(js.get_axis(AXIS_THROTTLE)),
@@ -82,11 +88,16 @@ def read_controls(js):
 
 # ---------------- storage ----------------
 class Episode:
+    """Streams one driving episode to a compressed, chunked HDF5 file on disk."""
+
     def __init__(self):
+        """Create the timestamped HDF5 file with resizable datasets for frames, controls, and timestamps."""
         os.makedirs(DATA_DIR, exist_ok=True)
         self.path = os.path.join(DATA_DIR, datetime.now().strftime("ep_%Y%m%d_%H%M%S.h5"))
         self.f = h5py.File(self.path, "w")
         shape = (OUT_H, OUT_W, 3)
+        # Resizable datasets (maxshape starts with None) let episodes grow without pre-allocating size.
+        # LZF compression keeps image storage fast enough for real-time 20 Hz recording.
         self.ds = (
             self.f.create_dataset("frames", (0, *shape), np.uint8, maxshape=(None, *shape),
                                   chunks=(32, *shape), compression="lzf"),
@@ -98,12 +109,14 @@ class Episode:
         self.n = 0
 
     def add(self, frame, ctrl, t):
+        """Append one (frame, controls, timestamp) sample to RAM and flush every FLUSH_EVERY samples."""
         for b, x in zip(self.buf, (frame, ctrl, t)):
             b.append(x)
         if len(self.buf[0]) >= FLUSH_EVERY:
             self.flush()
 
     def flush(self):
+        """Write buffered RAM samples to the HDF5 datasets in one contiguous resize/write."""
         k = len(self.buf[0])
         if not k:
             return
@@ -114,7 +127,10 @@ class Episode:
         self.n += k
 
     def close(self, keep=True):
-        """Returns True if the file was kept."""
+        """Flush and close the file; delete it if discarded or shorter than MIN_EPISODE_S.
+
+        Returns True if the episode file was kept on disk.
+        """
         self.flush()
         self.f.close()
         if keep and self.n >= HZ * MIN_EPISODE_S:
@@ -125,8 +141,10 @@ class Episode:
 
 # ---------------- modes ----------------
 def probe(js, joystick_index):
+    """Print live controller axis values and pressed buttons so you can verify DualSense mappings."""
     from pygame._sdl2 import controller
 
+    # Ask SDL's GameController database for human-readable DualSense names (LX, L2, R2, etc.).
     controller.init()
     pad = controller.Controller(joystick_index) if controller.is_controller(joystick_index) else None
     mapping = pad.get_mapping() if pad is not None else {}
@@ -144,6 +162,7 @@ def probe(js, joystick_index):
              if control not in ("crc", "platform")}
     axes = [names.get(f"a{i}", f"A{i}") for i in range(js.get_numaxes())]
     buttons = [names.get(f"b{i}", f"B{i}") for i in range(js.get_numbuttons())]
+
     print(f"Recorder uses axis {AXIS_STEER} for steer, {AXIS_BRAKE} for brake, "
           f"and {AXIS_THROTTLE} for throttle.")
     print("Move sticks, pull triggers, or hold a button. Ctrl+C to stop.")
@@ -160,14 +179,17 @@ def probe(js, joystick_index):
 
 
 def check_crop(grab):
+    """Capture one frame and save crop_full.png + crop_out.png so you can verify the model's view."""
     frame = None
-    for _ in range(40):           # first dxcam grab can be None
+    for _ in range(40):  # first dxcam grab can return None until a new desktop frame arrives
         frame = grab.grab()
         if frame is not None:
             break
         time.sleep(0.05)
     if frame is None:
         sys.exit("Could not capture a frame. Is the chiaki-ng window visible on the main monitor?")
+
+    # Draw the red crop rectangle on the full frame and save a 4x zoomed preview of the downscaled output.
     h, w = frame.shape[:2]
     t, b, l, r = CROP
     vis = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
@@ -181,12 +203,14 @@ def check_crop(grab):
 
 
 def status(ep, hz, c):
+    """Overwrite the console status line with recording state, actual loop Hz, and live controls."""
     state = f"REC {ep.n + len(ep.buf[0]):6d} fr" if ep else "idle         "
     print(f"\r{state} | {hz:4.1f} Hz | steer {c[0]:+.2f}  gas {c[1]:.2f}  brake {c[2]:.2f}   ",
           end="", flush=True)
 
 
 def record(js, grab):
+    """Run the 20 Hz recording loop controlled by F9 (start/stop), F10 (discard), and F12 (quit)."""
     print("\nF9 start/stop episode | F10 discard episode | F12 quit\n")
     period = 1 / HZ
     ep, saved = None, 0
@@ -194,6 +218,7 @@ def record(js, grab):
     next_t = time.perf_counter()
     try:
         while not pressed(VK_F12):
+            # Toggle recording on/off with F9.
             if pressed(VK_F9):
                 if ep:
                     saved += ep.close()
@@ -201,32 +226,38 @@ def record(js, grab):
                           else "\ntoo short, dropped")
                     ep = None
                 else:
+                    # SDL reports uninitialized triggers as 0.0 (half-pressed) until pulled once.
                     if 0.0 in (js.get_axis(AXIS_THROTTLE), js.get_axis(AXIS_BRAKE)):
                         print("\n! a trigger reads exactly 0.0 (should rest at -1). Pull both triggers once.")
                     ep = Episode()
                     print(f"\nrecording -> {ep.path}")
+
+            # Discard the active episode immediately with F10 (e.g. after a crash).
             if pressed(VK_F10) and ep:
                 ep.close(keep=False)
                 ep = None
                 print("\ndiscarded")
 
+            # Sample frame and controls back-to-back so timestamps stay tightly paired.
             frame = grab.grab()
-            ctrl = read_controls(js)  # read right after the frame so they pair up
+            ctrl = read_controls(js)
             now = time.perf_counter()
             if ep and frame is not None:
                 ep.add(preprocess(frame), ctrl, now)
 
+            # Refresh the console status once per second.
             ticks += 1
             if now - last_status >= 1:
                 status(ep, ticks / (now - last_status), ctrl)
                 ticks, last_status = 0, now
 
+            # Drift-free fixed-rate pacing: sleep until the next scheduled tick without bursting on lag.
             next_t += period
             delay = next_t - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
             else:
-                next_t = time.perf_counter()  # fell behind: don't burst to catch up
+                next_t = time.perf_counter()
     finally:
         if ep:
             saved += ep.close()
@@ -234,6 +265,7 @@ def record(js, grab):
 
 
 def main():
+    """Parse CLI arguments and dispatch to --probe, --check-crop, or live recording."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--probe", action="store_true", help="show raw controller axes")
     ap.add_argument("--check-crop", action="store_true", help="save one frame with the crop drawn")

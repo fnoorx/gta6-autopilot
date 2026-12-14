@@ -14,6 +14,8 @@ Windows 10 version 2004 or later.
 python -m venv .venv
 $env:VGAMEPAD_SKIP_VIGEMBUS_INSTALL = 'true'
 .\.venv\Scripts\python.exe -m pip install h5py pygame-ce opencv-python dxcam mss vgamepad
+.\.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+.\.venv\Scripts\python.exe -m pip install ultralytics
 ```
 
 Install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0)
@@ -25,7 +27,17 @@ before running a test that sends controller input.
 # Preview the GPS target without sending controller input
 .\.venv\Scripts\python.exe drive_test.py route
 
-# Run a four-second GPS steering test on a clear runway
+# Preview live YOLO vehicle detection, tracking, CIPO, and GPS in Manual
+.\.venv\Scripts\python.exe drive_test.py detect
+
+# Add YOLOP drivable-area & lane segmentation + shadow-mode logging (add --hood-cam for hood view)
+.\.venv\Scripts\python.exe drive_test.py detect --road
+
+# Combined GPS + lane + CIPO controller (starts in Manual shadow mode; F8 engages, F7/DualSense releases)
+# Add --record to auto-record each engaged run into data/recordings/sessions/ (F9 toggles manual rec)
+.\.venv\Scripts\python.exe drive_test.py fsd --profile chill --record
+
+# Run a GPS steering test (with instant DualSense brake/steer override + 5s disengagement clips)
 .\.venv\Scripts\python.exe drive_test.py follow
 
 # Measure the time from virtual Options input to a visible menu change
