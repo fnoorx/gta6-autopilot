@@ -96,13 +96,17 @@ def _is_ego_vehicle(box, frame_w, frame_h):
     return bottom > 0.76 and 0.30 <= cx <= 0.70 and (bw > 0.16 or bh > 0.22)
 
 
-def forward_corridor(frame_w, frame_h, heading_deg=0.0, bend_deg=0.0, steer=None, steps=8):
+def forward_corridor(frame_w, frame_h, heading_deg=0.0, bend_deg=0.0, steer=None,
+                     car_yaw=0.0, steps=8):
     """Build a smooth curved perspective CIPO corridor polygon matching GTA 6's real turning arc.
 
-    Uses a progressive quadratic centerline dx(t) = s1*t + s2*t^2 so:
-      - On straights and gentle lane trims (|steer| <= 0.20), the corridor stays nearly straight
-        just like the car's actual physical path (R ~ 140 m), never peeling off a car dead ahead.
-      - Near the front bumper (small t), s1 stays small so the near zone always protects our nose.
+    Uses a progressive quadratic centerline dx(t) = (s1 + yaw_shift)*t + s2*t^2 so:
+      - On straights and gentle lane trims (|steer| <= 0.20, |car_yaw| < 8 deg), the corridor
+        stays nearly straight just like the car's actual physical path (R ~ 140 m).
+      - When the car finishes turning ahead of GTA's lagging chase camera (|car_yaw| >= 8 deg),
+        `yaw_shift` aims the corridor out of the car's actual turned nose instead of straight into
+        the lagging camera's view (eliminating false post-turn STOP_HOLDs and catching threats in
+        front of the turned bumper).
       - In real sharp turns (|steer| >= 0.35), s2 progressively bends the far tip into the turn.
     """
     h = heading_deg or 0.0
@@ -126,13 +130,22 @@ def forward_corridor(frame_w, frame_h, heading_deg=0.0, bend_deg=0.0, steer=None
         sgn_b = 1.0 if b >= 0.0 else -1.0
         s2 = sgn_b * float(np.interp(ab, [0.0, 20.0, 40.0, 55.0], [0.0, 0.015, 0.065, 0.110])) * frame_w
 
+    # Aim corridor along the car's actual turned nose when GTA's chase camera lags behind
+    # (|car_yaw| >= 8 deg deadzone keeps straightaways 100% untouched).
+    ay = abs(float(car_yaw or 0.0))
+    if ay >= 8.0:
+        eff_yaw = (1.0 if car_yaw >= 0.0 else -1.0) * (ay - 8.0)
+        yaw_shift = float(np.clip((eff_yaw / 74.0) * 0.62, -0.32, 0.32)) * frame_w
+    else:
+        yaw_shift = 0.0
+
     near_y = frame_h * 0.78
     far_y = frame_h * 0.46
     # Match the ego car's actual lane width closely so adjacent-lane cars beside our fenders don't clip in.
     near_half = frame_w * 0.105
     # Slightly tighten the far corridor tip during turns to avoid clipping adjacent oncoming traffic.
     turn_amt = abs(steer) * 1.4 if steer is not None else max(abs(h), abs(b)) / 35.0
-    turn_tight = 1.0 - 0.18 * min(1.0, turn_amt)
+    turn_tight = 1.0 - 0.18 * min(1.0, max(turn_amt, ay / 40.0))
     far_half = frame_w * 0.052 * turn_tight
     cx = frame_w * 0.5
 
@@ -141,7 +154,7 @@ def forward_corridor(frame_w, frame_h, heading_deg=0.0, bend_deg=0.0, steer=None
         t = i / steps
         y = round(near_y + (far_y - near_y) * t)
         half = near_half * (1.0 - t) + far_half * t
-        center = cx + s1 * t + s2 * (t * t)
+        center = cx + (s1 + yaw_shift) * t + s2 * (t * t)
         left_edge.append((round(center - half), y))
         right_edge.append((round(center + half), y))
     return left_edge + list(reversed(right_edge))
@@ -485,6 +498,80 @@ class RoadSpeedEstimator:
         return self.speed_ema
 
 
+def is_box_in_cipo_path(box, frame_w, frame_h, corridor, heading_deg=0.0, steer=None, car_yaw=0.0):
+    """Return True if vehicle/ped box `(x1, y1, x2, y2)` threatens our planned forward path.
+
+    Shared by live `Perception.step()` and automated regression tests (`test_scenarios.py`) so
+    adjacent-lane exclusions, active-turn corner checks, `car_yaw` chase-cam alignment, and the
+    near-bumper nose guard stay 1:1.
+    """
+    x1, y1, x2, y2 = box
+    cx_norm = ((x1 + x2) * 0.5) / frame_w
+    bottom_center = ((x1 + x2) * 0.5, y2)
+    ay = abs(float(car_yaw or 0.0))
+    active_turn = (abs(steer or 0.0) >= 0.25) or (abs(heading_deg or 0.0) >= 25.0) or (ay >= 18.0)
+    y2_norm = y2 / frame_h
+    bw_norm = (x2 - x1) / frame_w
+
+    # Shift medium-range hood centerline toward the car's turned nose when camera lags (|car_yaw|>=12d),
+    # while keeping ultra-close bumper range (y>=0.66) protecting both front fenders.
+    if ay >= 12.0:
+        eff_y = (1.0 if car_yaw >= 0.0 else -1.0) * (ay - 12.0)
+        nose_cx = 0.50 + float(np.clip(eff_y / 145.0, -0.18, 0.18))
+    else:
+        nose_cx = 0.50
+
+    # Ignore vehicles sitting off beside our left/right doors in an adjacent lane
+    # (e.g. stopped next to us with clear road straight ahead) unless we're turning into them.
+    if y2_norm >= 0.56 and not active_turn:
+        if x2 / frame_w < 0.41 or x1 / frame_w > 0.59:
+            return False
+        if abs(cx_norm - 0.50) > 0.13:
+            return False
+
+    # At medium range (0.52..0.625), also ignore cars whose body center is a full lane off-center
+    # (|cx-nose_cx| > 0.105) when they stay outside our true hood centerline and we aren't steering
+    # into them (eliminates adjacent-lane STOP_HOLD freezes with 0 safety drops).
+    side = cx_norm - nose_cx
+    steering_toward = (side * (steer or 0.0) > 0.015) or (side * (heading_deg or 0.0) > 1.5)
+    crosses_hood = (x2 / frame_w >= (nose_cx - 0.035)) and (x1 / frame_w <= (nose_cx + 0.035))
+    if 0.52 <= y2_norm < 0.625 and abs(side) > 0.105 and not steering_toward and not crosses_hood:
+        return False
+
+    # During an active turn (|steer|>0.15 or |heading|>20d), a non-close vehicle (y2/h < 0.625)
+    # whose entire body stays strictly on the OPPOSITE side of our centerline (`x2 <= nose_cx-0.01`
+    # on a right turn, or `x1 >= nose_cx+0.01` on a left turn) cannot block us as we turn away
+    # from it, while close bumper threats (y2/h >= 0.625, e.g. 181325 crossing SUV) stay protected.
+    turn_sign = 1.0 if ((steer or 0.0) > 0.15 or (heading_deg or 0.0) > 20.0) else (
+        -1.0 if ((steer or 0.0) < -0.15 or (heading_deg or 0.0) < -20.0) else 0.0
+    )
+    if active_turn and turn_sign != 0.0 and y2_norm < 0.625:
+        if turn_sign > 0.0 and (x2 / frame_w) <= (nose_cx - 0.01) and cx_norm <= (nose_cx - 0.06):
+            return False
+        if turn_sign < 0.0 and (x1 / frame_w) >= (nose_cx + 0.01) and cx_norm >= (nose_cx + 0.06):
+            return False
+
+    # Test bottom-center; during active turns for genuinely close wide vehicles (y2/h>=0.54,
+    # e.g. a parked tow truck blocking a T-junction), also test inner 25% bottom corners so
+    # we brake before clipping it without freezing on distant adjacent-lane trucks (y2/h<0.54).
+    hit = _point_in_poly(bottom_center, corridor)
+    if not hit and active_turn and y2_norm >= 0.54 and bw_norm >= 0.12:
+        q_left = (x1 + 0.25 * (x2 - x1), y2)
+        q_right = (x1 + 0.75 * (x2 - x1), y2)
+        hit = _point_in_poly(q_left, corridor) or _point_in_poly(q_right, corridor)
+
+    # Hard near-bumper nose guard: tracks the car's turned hood `nose_cx` (`0.50` when camera is
+    # aligned, shifted toward the car's nose during chase-cam lag) so close bumper threats stay
+    # protected while cars beside our rear doors/spoiler at high `|car_yaw|` don't trigger STOP.
+    if not hit and y2_norm >= 0.53 and bw_norm >= 0.055:
+        if y2_norm >= 0.625:
+            if (x2 / frame_w) >= (nose_cx - 0.07) and (x1 / frame_w) <= (nose_cx + 0.07):
+                hit = True
+        elif crosses_hood:
+            hit = True
+    return hit
+
+
 class Perception:
     """YOLO11n FP16 detector + IoU tracker + CIPO lead-vehicle selector."""
 
@@ -513,7 +600,7 @@ class Perception:
         dev_name = torch.cuda.get_device_name(0) if self.quantize else "CPU"
         print(f"Perception ready: {weights} on {dev_name} ({'FP16' if self.quantize else 'FP32'}, {imgsz[1]}x{imgsz[0]})")
 
-    def step(self, frame_rgb, heading_deg=0.0, bend_deg=0.0, vp=None, steer=None):
+    def step(self, frame_rgb, heading_deg=0.0, bend_deg=0.0, vp=None, steer=None, car_yaw=0.0):
         """Run detection, tracking, CIPO selection, and braking cue evaluation on one RGB frame."""
         frame_h, frame_w = frame_rgb.shape[:2]
         y_top = round(frame_h * self.roi_y[0])
@@ -554,42 +641,18 @@ class Perception:
         objects = self.tracker.update(raw_dets, now)
         speed = self.speed_est.update(frame_rgb, now, vehicle_boxes=[o.box for o in objects], vp=vp)
         corridor = forward_corridor(
-            frame_w, frame_h, heading_deg=heading_deg, bend_deg=bend_deg, steer=steer
+            frame_w, frame_h, heading_deg=heading_deg, bend_deg=bend_deg, steer=steer, car_yaw=car_yaw
         )
 
         cipo = None
-        active_turn = (abs(steer or 0.0) >= 0.25) or (abs(heading_deg or 0.0) >= 25.0)
         for obj in objects:
             if obj.conf < CIPO_MIN_CONF:
                 continue
-            x1, y1, x2, y2 = obj.box
-            cx_norm = ((x1 + x2) * 0.5) / frame_w
-            bottom_center = ((x1 + x2) * 0.5, y2)
-            # Ignore vehicles sitting off beside our left/right doors in an adjacent lane
-            # (e.g. stopped next to us with clear road straight ahead) unless we're turning into them.
-            if y2 / frame_h >= 0.56 and not active_turn:
-                if x2 / frame_w < 0.41 or x1 / frame_w > 0.59:
-                    continue
-                if abs(cx_norm - 0.50) > 0.13:
-                    continue
-            # Test bottom-center; during active turns for genuinely close wide vehicles (y2/h>=0.54,
-            # e.g. a parked tow truck blocking a T-junction), also test inner 25% bottom corners so
-            # we brake before clipping it without freezing on distant adjacent-lane trucks (y2/h<0.54).
-            hit = _point_in_poly(bottom_center, corridor)
-            if not hit and active_turn and (y2 / frame_h) >= 0.54 and (x2 - x1) / frame_w >= 0.12:
-                q_left = (x1 + 0.25 * (x2 - x1), y2)
-                q_right = (x1 + 0.75 * (x2 - x1), y2)
-                hit = _point_in_poly(q_left, corridor) or _point_in_poly(q_right, corridor)
-            # Hard near-bumper nose guard: any vehicle directly overlapping our front headlights
-            # (x in [0.43..0.57]) at close range (y2/h >= 0.53) is ALWAYS in-path, even if we just
-            # started steering away (prevents driving straight into a car while pulling back into lane).
-            if not hit and (y2 / frame_h) >= 0.53 and (x2 - x1) / frame_w >= 0.055:
-                if (x2 / frame_w) >= 0.43 and (x1 / frame_w) <= 0.57:
-                    hit = True
-            if hit:
+            if is_box_in_cipo_path(obj.box, frame_w, frame_h, corridor,
+                                   heading_deg=heading_deg, steer=steer, car_yaw=car_yaw):
                 obj.in_path = True
                 # Closest object has the largest y2 (lowest on screen, nearest our bumper).
-                if cipo is None or y2 > cipo.box[3]:
+                if cipo is None or obj.box[3] > cipo.box[3]:
                     cipo = obj
 
         # Evaluate lead-vehicle brake lights and compute speed-adaptive longitudinal cue.
@@ -611,7 +674,7 @@ class Perception:
             valid_ttc = cipo.ttc_s if width_frac >= TTC_MIN_WIDTH else None
 
             if ((prox_y >= brake_y and width_frac >= BRAKE_MIN_WIDTH)
-                    or width_frac >= brake_w
+                    or (width_frac >= brake_w and prox_y >= 0.54)
                     or (valid_ttc is not None and valid_ttc <= BRAKE_TTC_S)):
                 raw_cue = "BRAKE"
             elif ((prox_y >= CAUTION_PROX_Y and width_frac >= CAUTION_MIN_WIDTH)

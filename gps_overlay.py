@@ -1,6 +1,7 @@
 """Transparent game annotations that stay above chiaki-ng and out of capture."""
 
 import ctypes
+import math
 import sys
 import threading
 import time
@@ -32,13 +33,31 @@ user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
 
 MAX_BOXES = 20  # pre-allocated canvas box pool (avoids widget churn at 20 Hz)
 
+# Shared Tesla/OLED dark-glass palette (matched to demo_recorder.py).
+HEX_CARD = "#121418"
+HEX_CYAN = "#22e0ff"
+HEX_SPINE = "#e8fdff"
+HEX_GREEN = "#78eb6e"
+HEX_AMBER = "#ffc33c"
+HEX_RED = "#ff4b4b"
+HEX_PED = "#d27deb"
+HEX_WHITE = "#f2f5f8"
+HEX_MUTED = "#a5acb6"
+HEX_GPS = "#ffd23c"
+HEX_YAW = "#46ff64"
+
 
 class GpsOverlay:
     """Click-through transparent overlay anchored above chiaki-ng and hidden from screen capture.
 
-    Draws GPS steering marks plus optional live vehicle boxes, CIPO highlight, forward
-    corridor, and HUD state text. Because Windows excludes this window from desktop capture
-    (WDA_EXCLUDEFROMCAPTURE), perception never sees its own overlay drawings.
+    Uses a sleek, non-distracting dark-glass aesthetic matched to `demo_recorder.py`:
+      - Compact top-left status pill (dot + concise state + live speed metric).
+      - Clean 3D ground-projected path rails + bright centerline spine.
+      - Thin 1 px boxes on non-CIPO vehicles (zero floating label spam); crisp pill badge only
+        on the active CIPO when slowing/braking.
+      - Forward CIPO corridor hidden during CLEAR cruising when 3D rails are drawn, surfacing
+        automatically on CAUTION/BRAKE so the windshield stays clean.
+      - Unobstructed minimap GPS target vector + green `car_yaw` nose tick.
     """
 
     def __init__(self, game_hwnd):
@@ -51,8 +70,8 @@ class GpsOverlay:
         self.key_lock = threading.Lock()
         self.last_toggle = float("-inf")
 
-        # Build a borderless window filled with magenta (#ff00ff), which we later mark
-        # as 100% transparent so only the drawn shapes remain visible.
+        # Magenta (#ff00ff) acts as the 100% transparent Win32 color key so only drawn HUD
+        # elements float cleanly over chiaki-ng.
         self.root = tk.Tk()
         self.root.title("GPS overlay")
         self.root.overrideredirect(True)
@@ -61,33 +80,58 @@ class GpsOverlay:
         self.canvas = tk.Canvas(self.root, background="#ff00ff", highlightthickness=0, borderwidth=0)
         self.canvas.pack(fill="both", expand=True)
 
-        # Pre-create pooled shapes once and move/recolor them in place every tick (no flicker).
-        self.corridor = self.canvas.create_polygon(0, 0, 0, 0, 0, 0, 0, 0,
-                                                   fill="", outline="#44d7ff", width=2, state="hidden")
-        # 3D ground-projected path rails (left edge, right edge, and bright center spine).
-        self.road_left = self.canvas.create_line(0, 0, 0, 0, fill="#30e8ff", width=3,
-                                                 capstyle=tk.ROUND, joinstyle=tk.ROUND, smooth=True,
-                                                 state="hidden")
-        self.road_right = self.canvas.create_line(0, 0, 0, 0, fill="#30e8ff", width=3,
-                                                  capstyle=tk.ROUND, joinstyle=tk.ROUND, smooth=True,
-                                                  state="hidden")
-        self.road_path = self.canvas.create_line(0, 0, 0, 0, fill="#d8fbff", width=2,
-                                                 capstyle=tk.ROUND, joinstyle=tk.ROUND, smooth=True,
-                                                 state="hidden")
+        # Pre-allocate all shapes once and move/recolor in place every tick (zero flicker/GC).
+        self.corridor = self.canvas.create_polygon(
+            0, 0, 0, 0, 0, 0, 0, 0, fill="", outline=HEX_AMBER, width=1, dash=(6, 4), state="hidden"
+        )
+        # 3D ground-projected path rails (left edge, right edge, and crisp bright center spine).
+        self.road_left = self.canvas.create_line(
+            0, 0, 0, 0, fill=HEX_CYAN, width=2, capstyle=tk.ROUND, joinstyle=tk.ROUND,
+            smooth=True, state="hidden"
+        )
+        self.road_right = self.canvas.create_line(
+            0, 0, 0, 0, fill=HEX_CYAN, width=2, capstyle=tk.ROUND, joinstyle=tk.ROUND,
+            smooth=True, state="hidden"
+        )
+        self.road_path = self.canvas.create_line(
+            0, 0, 0, 0, fill=HEX_SPINE, width=2, capstyle=tk.ROUND, joinstyle=tk.ROUND,
+            smooth=True, state="hidden"
+        )
+
+        # Pooled vehicle bounding boxes (no per-car text spam; single sleek CIPO tag pill instead).
         self.boxes = [
-            self.canvas.create_rectangle(0, 0, 0, 0, outline="#45f088", width=2, state="hidden")
+            self.canvas.create_rectangle(0, 0, 0, 0, outline=HEX_GREEN, width=1, state="hidden")
             for _ in range(MAX_BOXES)
         ]
-        self.labels = [
-            self.canvas.create_text(0, 0, text="", fill="#45f088", anchor="sw",
-                                    font=("Consolas", 10, "bold"), state="hidden")
-            for _ in range(MAX_BOXES)
-        ]
-        self.hud_text = self.canvas.create_text(18, 18, text="", fill="#45f088", anchor="nw",
-                                                font=("Consolas", 13, "bold"), state="hidden")
-        self.line = self.canvas.create_line(0, 0, 0, 0, fill="#ffd23c", width=3, state="hidden")
-        self.dot = self.canvas.create_oval(0, 0, 0, 0, fill="#ffd23c", outline="#161616",
-                                           width=2, state="hidden")
+        self.cipo_pill_bg = self.canvas.create_rectangle(
+            0, 0, 0, 0, fill=HEX_CARD, outline=HEX_AMBER, width=1, state="hidden"
+        )
+        self.cipo_pill_txt = self.canvas.create_text(
+            0, 0, text="", fill=HEX_AMBER, anchor="nw", font=("Segoe UI", 9, "bold"), state="hidden"
+        )
+
+        # Compact top-left Tesla-style dark-glass status pill.
+        self.hud_bg = self.canvas.create_rectangle(
+            0, 0, 0, 0, fill=HEX_CARD, outline=HEX_CYAN, width=1, state="hidden"
+        )
+        self.hud_dot = self.canvas.create_oval(
+            0, 0, 0, 0, fill=HEX_CYAN, outline="", state="hidden"
+        )
+        self.hud_title = self.canvas.create_text(
+            0, 0, text="", fill=HEX_WHITE, anchor="w", font=("Segoe UI", 10, "bold"), state="hidden"
+        )
+        self.hud_metric = self.canvas.create_text(
+            0, 0, text="", fill=HEX_MUTED, anchor="w", font=("Segoe UI", 9), state="hidden"
+        )
+
+        # Minimap GPS steering vector, target dot, and optional green `car_yaw` nose tick.
+        self.line = self.canvas.create_line(0, 0, 0, 0, fill=HEX_GPS, width=2,
+                                            capstyle=tk.ROUND, state="hidden")
+        self.dot = self.canvas.create_oval(0, 0, 0, 0, fill=HEX_GPS, outline="#161616",
+                                           width=1, state="hidden")
+        self.yaw_line = self.canvas.create_line(0, 0, 0, 0, fill=HEX_YAW, width=2,
+                                                capstyle=tk.ROUND, state="hidden")
+
         self.root.update()
         self.hwnd = user32.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT: top-level window handle
 
@@ -97,13 +141,12 @@ class GpsOverlay:
             # WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
             user32.SetWindowLongPtrW(self.hwnd, -20, exstyle | 0x080800A0)
 
-            # Set chiaki-ng as the owner window so the overlay stays directly above it
-            # without floating on top of unrelated apps.
+            # Attach chiaki-ng as owner so the overlay stays directly above the game only.
             user32.SetWindowLongPtrW(self.hwnd, -8, game_hwnd)  # GWLP_HWNDPARENT
             if user32.GetWindow(self.hwnd, 4) != game_hwnd:  # GW_OWNER
                 raise RuntimeError("Windows could not attach the GPS overlay to chiaki-ng")
 
-            # Exclude this overlay from dxcam/mss screen capture so perception sees raw game pixels.
+            # Exclude this overlay from dxcam/mss screen capture so perception sees raw pixels.
             if not user32.SetWindowDisplayAffinity(self.hwnd, 0x11):  # WDA_EXCLUDEFROMCAPTURE
                 raise ctypes.WinError(ctypes.get_last_error())
 
@@ -124,9 +167,35 @@ class GpsOverlay:
             self.enabled = not self.enabled
             print(f"GPS overlay {'on' if self.enabled else 'off'}")
 
+    def _accent_for_state(self, hud_state, hud, perception):
+        """Pick the sleek accent color matching demo_recorder.py's visual language."""
+        st = (hud_state or "").upper()
+        if st in ("BRAKE", "STOP_HOLD"):
+            return HEX_RED
+        if st in ("CAUTION", "MANUAL"):
+            return HEX_AMBER
+        if st == "ARRIVED":
+            return HEX_GREEN
+        if st == "ENGAGED":
+            return HEX_CYAN
+        # Fallback for legacy callers passing only a raw `hud` string.
+        raw = (hud or "").upper()
+        if "BRAKE" in raw or "STOP_HOLD" in raw:
+            return HEX_RED
+        if "CAUTION" in raw or "MANUAL" in raw:
+            return HEX_AMBER
+        if "ARRIVED" in raw:
+            return HEX_GREEN
+        if perception is not None and perception.cue == "BRAKE":
+            return HEX_RED
+        if perception is not None and perception.cue == "CAUTION":
+            return HEX_AMBER
+        return HEX_CYAN
+
     def update(self, frame_region, player, target, perception=None, hud=None,
-               road_path=None, road_rails=None):
-        """Redraw GPS marks, 3D ground-projected road ribbon, and optional perception boxes/corridor."""
+               road_path=None, road_rails=None, car_yaw=0.0, hud_metric=None,
+               hud_state=None):
+        """Redraw GPS marks, 3D road ribbon, non-distracting boxes, and compact status pill."""
         if frame_region is None:
             return
         left, top, right, bottom = frame_region
@@ -143,22 +212,40 @@ class GpsOverlay:
             self.root.update_idletasks()
             return
 
-        # 1. Update minimap GPS steering line and target dot.
+        # 1. Minimap GPS steering line (starts 9 px outside player arrow so arrow stays readable).
         if player is not None and target is not None:
-            self.canvas.coords(self.line, *player, *target)
-            x, y = target
-            self.canvas.coords(self.dot, x - 7, y - 7, x + 7, y + 7)
-            self.canvas.itemconfigure(self.line, state="normal")
+            px, py = player
+            tx, ty = target
+            dist = math.hypot(tx - px, ty - py)
+            if dist > 10.0:
+                sx = px + (tx - px) * (9.0 / dist)
+                sy = py + (ty - py) * (9.0 / dist)
+                self.canvas.coords(self.line, sx, sy, tx, ty)
+                self.canvas.itemconfigure(self.line, state="normal")
+            else:
+                self.canvas.itemconfigure(self.line, state="hidden")
+            self.canvas.coords(self.dot, tx - 5, ty - 5, tx + 5, ty + 5)
             self.canvas.itemconfigure(self.dot, state="normal")
         else:
             self.canvas.itemconfigure(self.line, state="hidden")
             self.canvas.itemconfigure(self.dot, state="hidden")
 
-        # 2. Update 3D ground-projected path ribbon (left/right rails + bright center spine).
-        path_color = {"CLEAR": "#22e0ff", "CAUTION": "#ffb830", "BRAKE": "#ff3b3b"}.get(
-            perception.cue if perception is not None else "CLEAR", "#22e0ff"
-        )
-        if road_rails and len(road_rails[0]) >= 2 and len(road_rails[1]) >= 2:
+        # Subtle green car-nose tick on the minimap when chase-camera lag rotates the player arrow.
+        if player is not None and abs(car_yaw) >= 8.0:
+            px, py = player
+            rad = math.radians(car_yaw)
+            ax, ay = px + 9.0 * math.sin(rad), py - 9.0 * math.cos(rad)
+            bx, by = px + 21.0 * math.sin(rad), py - 21.0 * math.cos(rad)
+            self.canvas.coords(self.yaw_line, ax, ay, bx, by)
+            self.canvas.itemconfigure(self.yaw_line, state="normal")
+        else:
+            self.canvas.itemconfigure(self.yaw_line, state="hidden")
+
+        # 2. Clean 3D ground-projected path rails + bright center spine.
+        cue = perception.cue if perception is not None else "CLEAR"
+        path_color = {"CLEAR": HEX_CYAN, "CAUTION": HEX_AMBER, "BRAKE": HEX_RED}.get(cue, HEX_CYAN)
+        has_rails = bool(road_rails and len(road_rails[0]) >= 2 and len(road_rails[1]) >= 2)
+        if has_rails:
             left_pts, right_pts = road_rails
             self.canvas.coords(self.road_left, *[c for pt in left_pts for c in pt])
             self.canvas.coords(self.road_right, *[c for pt in right_pts for c in pt])
@@ -171,51 +258,91 @@ class GpsOverlay:
         if road_path and len(road_path) >= 2:
             flat_path = [coord for pt in road_path for coord in pt]
             self.canvas.coords(self.road_path, *flat_path)
-            spine_color = "#e8fdff" if road_rails else path_color
+            spine_color = HEX_SPINE if has_rails else path_color
             self.canvas.itemconfigure(self.road_path, fill=spine_color, state="normal")
         else:
             self.canvas.itemconfigure(self.road_path, state="hidden")
 
-        # 3. Update forward corridor and pooled vehicle bounding boxes (CIPO highlighted).
+        # 3. Vehicle boxes & smart CIPO corridor (zero label clutter during clear cruising).
         used = 0
+        cipo_badge_drawn = False
         if perception is not None:
-            corridor_color = {"CLEAR": "#44d7ff", "CAUTION": "#ffb830", "BRAKE": "#ff3b3b"}.get(
-                perception.cue, "#44d7ff"
-            )
-            flat = [coord for pt in perception.corridor for coord in pt]
-            self.canvas.coords(self.corridor, *flat)
-            self.canvas.itemconfigure(self.corridor, outline=corridor_color, state="normal")
+            # Hide the corridor wireframe during CLEAR driving when 3D rails already show the path;
+            # surface it automatically on CAUTION/BRAKE or in non-ribbon detect mode.
+            show_corridor = (cue in ("CAUTION", "BRAKE")) or (not has_rails)
+            if show_corridor and perception.corridor:
+                c_col = {
+                    "CLEAR": HEX_CYAN, "CAUTION": HEX_AMBER, "BRAKE": HEX_RED
+                }.get(cue, HEX_CYAN)
+                flat = [coord for pt in perception.corridor for coord in pt]
+                self.canvas.coords(self.corridor, *flat)
+                self.canvas.itemconfigure(
+                    self.corridor, outline=c_col, width=2 if cue == "BRAKE" else 1, state="normal"
+                )
+            else:
+                self.canvas.itemconfigure(self.corridor, state="hidden")
 
             for obj in perception.objects[:MAX_BOXES]:
                 x1, y1, x2, y2 = obj.box
                 if obj.is_cipo:
-                    color = "#ff3b3b" if perception.cue == "BRAKE" else "#ffb830"
-                    width = 3
-                    ttc = f" {obj.ttc_s:.1f}s" if obj.ttc_s is not None else ""
-                    brk = " [BRK]" if obj.brake_lights else ""
-                    text = f"#{obj.track_id} LEAD{ttc}{brk}"
+                    color = HEX_RED if cue == "BRAKE" else (HEX_AMBER if cue == "CAUTION" else HEX_CYAN)
+                    width = 3 if cue == "BRAKE" else 2
+                    if cue in ("CAUTION", "BRAKE"):
+                        ttc = f" {obj.ttc_s:.1f}s" if obj.ttc_s is not None else ""
+                        tag = f"STOP | CIPO{ttc}" if cue == "BRAKE" else f"LEAD{ttc}"
+                        ty = max(6, y1 - 22)
+                        self.canvas.coords(self.cipo_pill_txt, x1 + 6, ty + 2)
+                        self.canvas.itemconfigure(self.cipo_pill_txt, text=tag, fill=color, state="normal")
+                        tb = self.canvas.bbox(self.cipo_pill_txt)
+                        if tb:
+                            self.canvas.coords(self.cipo_pill_bg, tb[0] - 6, tb[1] - 2, tb[2] + 6, tb[3] + 2)
+                            self.canvas.itemconfigure(self.cipo_pill_bg, outline=color, state="normal")
+                            cipo_badge_drawn = True
                 else:
-                    color = "#45f088" if obj.cls_name != "person" else "#ff66cc"
-                    width = 2
-                    text = f"#{obj.track_id} {obj.cls_name}"
+                    # Thin 1 px outlines keep traffic awareness high without visual noise.
+                    color = HEX_PED if obj.cls_name == "person" else HEX_GREEN
+                    width = 1
                 self.canvas.coords(self.boxes[used], x1, y1, x2, y2)
                 self.canvas.itemconfigure(self.boxes[used], outline=color, width=width, state="normal")
-                self.canvas.coords(self.labels[used], x1 + 2, max(14, y1 - 2))
-                self.canvas.itemconfigure(self.labels[used], text=text, fill=color, state="normal")
                 used += 1
         else:
             self.canvas.itemconfigure(self.corridor, state="hidden")
 
         for i in range(used, MAX_BOXES):
             self.canvas.itemconfigure(self.boxes[i], state="hidden")
-            self.canvas.itemconfigure(self.labels[i], state="hidden")
+        if not cipo_badge_drawn:
+            self.canvas.itemconfigure(self.cipo_pill_bg, state="hidden")
+            self.canvas.itemconfigure(self.cipo_pill_txt, state="hidden")
 
-        # 3. Update optional top-left HUD state badge.
+        # 4. Compact top-left dark-glass status pill (auto-sized for any Windows DPI scaling).
         if hud:
-            hud_color = "#ff3b3b" if "BRAKE" in hud else ("#ffb830" if "CAUTION" in hud else "#45f088")
-            self.canvas.itemconfigure(self.hud_text, text=hud, fill=hud_color, state="normal")
+            accent = self._accent_for_state(hud_state, hud, perception)
+            px0, py0 = 14, 12
+            self.canvas.coords(self.hud_title, px0 + 26, py0 + 14)
+            self.canvas.itemconfigure(self.hud_title, text=hud, fill=HEX_WHITE, state="normal")
+            tb = self.canvas.bbox(self.hud_title)
+            text_h = (tb[3] - tb[1]) if tb else 16
+            ph = max(28, text_h + 10)
+            cy = py0 + ph / 2.0
+            self.canvas.coords(self.hud_title, px0 + 26, cy)
+            self.canvas.coords(self.hud_dot, px0 + 10, cy - 4, px0 + 18, cy + 4)
+            self.canvas.itemconfigure(self.hud_dot, fill=accent, state="normal")
+            tb = self.canvas.bbox(self.hud_title)
+            right_x = (tb[2] if tb else px0 + 140) + 12
+            if hud_metric:
+                self.canvas.coords(self.hud_metric, right_x, cy)
+                self.canvas.itemconfigure(
+                    self.hud_metric, text=f"|  {hud_metric}", fill=HEX_MUTED, state="normal"
+                )
+                mb = self.canvas.bbox(self.hud_metric)
+                right_x = (mb[2] if mb else right_x + 70) + 12
+            else:
+                self.canvas.itemconfigure(self.hud_metric, state="hidden")
+            self.canvas.coords(self.hud_bg, px0, py0, right_x, py0 + ph)
+            self.canvas.itemconfigure(self.hud_bg, outline=accent, state="normal")
         else:
-            self.canvas.itemconfigure(self.hud_text, state="hidden")
+            for item in (self.hud_bg, self.hud_dot, self.hud_title, self.hud_metric):
+                self.canvas.itemconfigure(item, state="hidden")
 
         # Only resize/reposition the Win32 window when chiaki-ng actually moved or resized.
         if self.region != frame_region:

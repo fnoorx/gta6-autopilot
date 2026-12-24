@@ -365,48 +365,57 @@ def detect_waypoint_pin(small, scale):
     return best[1] if best is not None else None
 
 
-def _build_arrow_templates(size=31, angles=range(-74, 75, 2)):
-    """Pre-build normalized rotated chevron templates for GTA 6's minimap player icon.
+def _build_arrow_templates(size=31, angles=range(-74, 75, 1)):
+    """Pre-build anti-aliased GTA 6 chevron templates as a matrix for vectorized 1-deg yaw lookup.
 
-    Restricted to [-74..+74 deg] because real chase-camera lag during driving never exceeds ~65 deg,
-    which mathematically eliminates the +/-120 deg equilateral-triangle rotational symmetry trap.
+    Geometry (tip=-0.24, wings=+/-0.20/+0.20, notch=+0.06, blur sigma=1.1) was calibrated directly
+    against live 1280x720 GTA 6 minimap captures and 152 dead-straight recorded frames (~0.97 corr).
+    Restricted to [-74..+74 deg] because real chase-camera lag never exceeds ~65 deg, which
+    mathematically eliminates the +/-120 deg equilateral-triangle rotational symmetry trap.
     """
     c = size / 2.0
     gy, gx = np.mgrid[0:size, 0:size]
     rmask = ((gx - c) ** 2 + (gy - c) ** 2) <= (0.38 * size) ** 2
-    base_pts = np.array([
-        [0.0, -0.34],
-        [0.24, 0.22],
-        [0.0, 0.12],
-        [-0.24, 0.22],
-    ], dtype=np.float32) * size
 
-    tpls = []
-    for deg in angles:
-        rad = math.radians(deg)
+    # Supersample 4x before downscaling & Gaussian PSF blur to match GTA 6's rendered ~6-7 px icon.
+    ss = 4
+    hi_size = size * ss
+    hi_c = hi_size / 2.0
+    base_pts = np.array([
+        [0.0, -0.24],
+        [0.20, 0.20],
+        [0.0, 0.06],
+        [-0.20, 0.20],
+    ], dtype=np.float32) * hi_size
+
+    deg_list = np.array(list(angles), dtype=np.float32)
+    rows = []
+    for deg in deg_list:
+        rad = math.radians(float(deg))
         ca, sa = math.cos(rad), math.sin(rad)
         rot = np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
-        pts = (base_pts @ rot.T) + np.array([c, c], dtype=np.float32)
-        t = np.zeros((size, size), dtype=np.float32)
-        t[rmask] = -1.0
-        cv2.fillPoly(t, [np.round(pts).astype(np.int32)], 1.0)
+        pts = (base_pts @ rot.T) + np.array([hi_c, hi_c], dtype=np.float32)
+        hi = np.full((hi_size, hi_size), -1.0, dtype=np.float32)
+        cv2.fillPoly(hi, [np.round(pts).astype(np.int32)], 1.0)
+        t = cv2.resize(hi, (size, size), interpolation=cv2.INTER_AREA)
+        t = cv2.GaussianBlur(t, (0, 0), sigmaX=1.1, sigmaY=1.1)
         v = t[rmask]
         v = v - v.mean()
-        v /= (np.linalg.norm(v) + 1e-6)
-        tpls.append((float(deg), v))
-    return tpls, rmask
+        rows.append(v / (np.linalg.norm(v) + 1e-6))
+    return deg_list, np.stack(rows, axis=0), rmask
 
 
-_ARROW_TEMPLATES, _ARROW_RMASK = _build_arrow_templates(31)
+_ARROW_DEGS, _ARROW_MAT, _ARROW_RMASK = _build_arrow_templates(31)
 
 
 def estimate_player_yaw(minimap, player):
-    """Measure the car's true minimap arrow yaw (-180..+180 deg, 0=camera-up, -left, +right).
+    """Measure the car's true minimap arrow yaw (-74..+74 deg, 0=camera-up, -left, +right).
 
     GTA 6's minimap rotates with the chase camera rather than the car chassis, so during sharp
     turns the camera lags up to ~60 deg behind the car while the white player arrow rotates to
-    show the car's true nose angle. Sub-pixel aligning the circular badge and correlating against
-    rotated chevron templates recovers car_yaw to ~2-4 deg in <0.15 ms CPU.
+    show the car's true nose angle. Uses an adaptive dark-badge threshold (separating the ~25-55
+    black badge from ~88-105 dark asphalt roads), center connected-component isolation, and
+    vectorized 1-deg template matching with parabolic sub-degree refinement (~0.5 ms CPU).
     """
     h, w = minimap.shape[:2]
     if h < 40 or w < 60 or player is None:
@@ -422,23 +431,38 @@ def estimate_player_yaw(minimap, player):
     gray = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY).astype(np.float32)
     ph, pw = gray.shape[:2]
     yy, xx = np.mgrid[0:ph, 0:pw]
-    r0 = np.hypot(xx - (px - x0), yy - (py - y0))
+    cx_p, cy_p = px - x0, py - y0
+    r0 = np.hypot(xx - cx_p, yy - cy_p)
+
+    # Adapt dark-badge threshold to the surrounding map ring so dark asphalt roads (~88-105)
+    # never merge into the black circular badge (~25-55) and wreck scale estimation.
+    outer = gray[(r0 >= pr * 0.78) & (r0 <= pr * 1.05)]
+    bg_med = float(np.median(outer)) if outer.size else 110.0
+    dark_thr = float(np.clip(bg_med - 26.0, 48.0, 70.0))
 
     # Auto-detect badge polarity (white arrow inside dark circle vs black arrow inside white circle).
-    dark_m = (gray < 100) & (r0 <= pr * 0.85)
-    bright_m = (gray > 185) & (r0 <= pr * 0.85)
+    dark_m = (gray < dark_thr) & (r0 <= pr * 0.72)
+    bright_m = (gray > 185) & (r0 <= pr * 0.72)
     if int(np.sum(dark_m)) >= int(np.sum(bright_m)):
         pol = 1.0
-        foot = cv2.morphologyEx(dark_m.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        badge_m = dark_m
     else:
         pol = -1.0
-        foot = cv2.morphologyEx(bright_m.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        badge_m = bright_m
+
+    # Close the inner white arrow hole with a radius-proportional kernel and isolate the center badge.
+    k = max(3, (round(pr * 0.55) | 1))
+    foot = cv2.morphologyEx(badge_m.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    _, labels = cv2.connectedComponents(foot)
+    cid = int(labels[cy_p, cx_p])
+    if cid > 0:
+        foot = (labels == cid).astype(np.uint8)
 
     ys, xs = np.nonzero(foot)
-    if len(xs) < 12:
+    if len(xs) < 10:
         return None, 0.0
     cx_sub, cy_sub = float(np.mean(xs)), float(np.mean(ys))
-    rad_est = float(np.clip(np.sqrt(len(xs) / math.pi), 4.0, pr * 0.9))
+    rad_est = float(np.clip(np.sqrt(len(xs) / math.pi), 3.0, pr * 0.72))
 
     size = 31
     scale = size / (2.2 * rad_est)
@@ -451,13 +475,16 @@ def estimate_player_yaw(minimap, player):
     pn = float(np.linalg.norm(pv))
     if pn < 10.0:
         return None, 0.0
-    pu = pv / pn
-
-    best_sc, best_deg = -1.0, 0.0
-    for deg, tv in _ARROW_TEMPLATES:
-        sc = float(np.dot(pu, tv))
-        if sc > best_sc:
-            best_sc, best_deg = sc, deg
+    scs = _ARROW_MAT @ (pv / pn)
+    bi = int(np.argmax(scs))
+    best_sc = float(scs[bi])
+    best_deg = float(_ARROW_DEGS[bi])
+    # Parabolic 3-point interpolation refines the 1-deg discrete peak to sub-degree precision.
+    if 0 < bi < len(scs) - 1:
+        y0s, y1s, y2s = float(scs[bi - 1]), float(scs[bi]), float(scs[bi + 1])
+        denom = y0s - 2.0 * y1s + y2s
+        if abs(denom) > 1e-6:
+            best_deg += float(np.clip(0.5 * (y0s - y2s) / denom, -0.5, 0.5))
     return best_deg, best_sc
 
 
@@ -681,7 +708,7 @@ class RouteTracker:
     def _track_yaw(self, minimap, player):
         """Update slew-limited EMA of the player arrow yaw relative to camera-up (0 deg on straights)."""
         yaw_raw, score = estimate_player_yaw(minimap, player)
-        if yaw_raw is not None and score >= 0.72:
+        if yaw_raw is not None and score >= 0.78:
             # Clamp tiny quantization around straight-ahead (|yaw| <= 5 deg) to prevent idle drift.
             if abs(yaw_raw) <= 5.0 and abs(self._yaw_ema) <= 6.0:
                 yaw_raw = 0.0
@@ -739,14 +766,57 @@ class RouteTracker:
 
 
 # ---------------- live debug window & overlay bridge ----------------
+# Shared dark-glass BGR palette (matched to demo_recorder.py & gps_overlay.py).
+_UI_BG = (20, 17, 15)
+_UI_HEADER = (26, 22, 19)
+_UI_CARD = (32, 26, 22)
+_UI_BORDER = (92, 82, 74)
+_UI_DIVIDER = (68, 60, 54)
+_UI_TRACK = (56, 50, 44)
+_UI_CYAN = (255, 220, 60)
+_UI_CYAN_GLOW = (255, 190, 30)
+_UI_GREEN = (120, 235, 110)
+_UI_AMBER = (60, 195, 255)
+_UI_RED = (70, 75, 255)
+_UI_WHITE = (242, 245, 248)
+_UI_MUTED = (176, 168, 158)
+
+
+def _blend_poly_roi(img, pts_i32, color, alpha):
+    """Alpha-blend a filled polygon strictly inside its tight ROI (keeps debug draw <1 ms)."""
+    h, w = img.shape[:2]
+    x0 = max(0, int(pts_i32[:, 0].min()) - 2)
+    y0 = max(0, int(pts_i32[:, 1].min()) - 2)
+    x1 = min(w, int(pts_i32[:, 0].max()) + 3)
+    y1 = min(h, int(pts_i32[:, 1].max()) + 3)
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = img[y0:y1, x0:x1]
+    layer = roi.copy()
+    shifted = pts_i32.copy()
+    shifted[:, 0] -= x0
+    shifted[:, 1] -= y0
+    cv2.fillPoly(layer, [shifted], color, cv2.LINE_AA)
+    cv2.addWeighted(layer, alpha, roi, 1.0 - alpha, 0.0, roi)
+
+
+def _blend_rect_roi(img, x0, y0, x1, y1, color=_UI_CARD, alpha=0.82, border=None):
+    """Draw a translucent dark-glass pill/card with an optional crisp 1 px border."""
+    h, w = img.shape[:2]
+    x0, y0 = max(0, int(x0)), max(0, int(y0))
+    x1, y1 = min(w, int(x1)), min(h, int(y1))
+    if x1 <= x0 or y1 <= y0:
+        return
+    roi = img[y0:y1, x0:x1]
+    layer = np.full_like(roi, color)
+    cv2.addWeighted(layer, alpha, roi, 1.0 - alpha, 0.0, roi)
+    if border is not None:
+        cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), border, 1, cv2.LINE_AA)
+
+
 def _draw_ground_ribbon_preview(preview, steer=None, bend_deg=0.0, vp=None,
                                 cue="CLEAR", state="CRUISE", chase_cam=True):
-    """Draw a camera-locked 3D ground-projected path ribbon flat onto the asphalt surface.
-
-    Anchored to the live YOLOP horizon vanishing point `vp=(vp_x_norm, vp_y_norm)` and driven by
-    the empirically calibrated steering arc so it auto-adapts to camera height (`High`/`Medium`)
-    and hills without ever projecting raw minimap lines through buildings.
-    """
+    """Draw a sleek Tesla-style 3D ground path ribbon onto the Drive debug viewport."""
     from road import project_ground_ribbon
 
     ph, pw = preview.shape[:2]
@@ -755,73 +825,164 @@ def _draw_ground_ribbon_preview(preview, steer=None, bend_deg=0.0, vp=None,
     poly, center, left, right = project_ground_ribbon(
         pw, ph, steer, bend_deg=bend_deg, chase_cam=chase_cam, vp=vp
     )
-    if len(center) < 2:
+    if len(center) < 2 or len(poly) < 4:
         return
     if state in ("NUDGE_L", "NUDGE_R"):
         fill_col, edge_col = (255, 220, 120), (255, 240, 170)
-    elif cue == "BRAKE":
-        fill_col, edge_col = (60, 65, 245), (100, 120, 255)
+    elif cue == "BRAKE" or state == "STOP_HOLD":
+        fill_col, edge_col = _UI_RED, (110, 115, 255)
     elif cue == "CAUTION":
-        fill_col, edge_col = (40, 175, 255), (100, 215, 255)
+        fill_col, edge_col = _UI_AMBER, (100, 215, 255)
     else:
-        fill_col, edge_col = (255, 190, 30), (255, 242, 120)  # glowing Tesla cyan-blue (BGR)
+        fill_col, edge_col = _UI_CYAN_GLOW, _UI_CYAN
 
-    # Render carpet fill and glowing rails onto separate layers so edges stay crisp on asphalt.
-    fill_layer = preview.copy()
-    cv2.fillPoly(fill_layer, [np.array(poly, dtype=np.int32)], fill_col, cv2.LINE_AA)
-    edge_layer = fill_layer.copy()
-    cv2.polylines(edge_layer, [np.array(left, dtype=np.int32)], False, edge_col, 2, cv2.LINE_AA)
-    cv2.polylines(edge_layer, [np.array(right, dtype=np.int32)], False, edge_col, 2, cv2.LINE_AA)
-    cv2.polylines(edge_layer, [np.array(center, dtype=np.int32)], False, (255, 255, 255), 1, cv2.LINE_AA)
-
-    # Soft ego-car body cutout (lower center) so the path lies flat on the road ahead of the bumper.
-    ego_fade = np.ones((ph, pw), dtype=np.float32)
-    if chase_cam:
-        ego_mask = np.zeros((ph, pw), dtype=np.uint8)
-        cv2.ellipse(ego_mask, (int(pw * 0.50), int(ph * 0.75)),
-                    (int(pw * 0.105), int(ph * 0.105)), 0, 0, 360, 255, -1)
-        ego_fade -= cv2.GaussianBlur(ego_mask.astype(np.float32) / 255.0, (13, 13), 0) * 0.90
-
-    # Blend fill softly (0.42) and rails brightly (0.82) wherever drawn pixels differ from base.
-    changed_edge = np.any(edge_layer != fill_layer, axis=2)
-    alpha = np.where(changed_edge, 0.85, 0.42).astype(np.float32) * ego_fade
-    changed_any = np.any(edge_layer != preview, axis=2)
-    alpha = np.where(changed_any, alpha, 0.0)[:, :, None]
-    preview[:] = (edge_layer.astype(np.float32) * alpha
-                  + preview.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
+    # Fast ROI-only translucent fill + crisp anti-aliased rails and white spine (matches demo_recorder).
+    _blend_poly_roi(preview, np.array(poly, dtype=np.int32), fill_col, 0.25)
+    cv2.polylines(preview, [np.array(left, dtype=np.int32)], False, edge_col, 2, cv2.LINE_AA)
+    cv2.polylines(preview, [np.array(right, dtype=np.int32)], False, edge_col, 2, cv2.LINE_AA)
+    cv2.polylines(preview, [np.array(center, dtype=np.int32)], False, _UI_WHITE, 1, cv2.LINE_AA)
 
 
 def _draw_road_preview(preview, road, frame_w, frame_h, cue="CLEAR"):
-    """Overlay YOLOP drivable asphalt (green) and lane markings (orange) on the preview."""
+    """Overlay YOLOP drivable asphalt (translucent green) and lane markings (crisp orange)."""
     ph, pw = preview.shape[:2]
-    da = cv2.resize(road.drivable_mask, (pw, ph), interpolation=cv2.INTER_NEAREST)
-    ll = cv2.resize(road.lane_mask, (pw, ph), interpolation=cv2.INTER_NEAREST)
-    # Blend drivable asphalt lightly in green and paint lane markings bright orange.
-    mask_da = da > 0
-    preview[mask_da] = (preview[mask_da].astype(np.float32) * 0.72
-                        + np.array([40, 210, 80], dtype=np.float32) * 0.28).astype(np.uint8)
-    preview[ll > 0] = (0, 140, 255)
+    da = cv2.resize(road.drivable_mask, (pw, ph), interpolation=cv2.INTER_NEAREST) > 0
+    if np.any(da):
+        tint = preview[da].astype(np.float32)
+        tint[:, 1] = np.clip(tint[:, 1] * 0.72 + 210.0 * 0.28, 0, 255)
+        tint[:, 0] *= 0.80
+        tint[:, 2] *= 0.80
+        preview[da] = tint.astype(np.uint8)
+    ll = cv2.resize(road.lane_mask, (pw, ph), interpolation=cv2.INTER_NEAREST) > 0
+    if np.any(ll):
+        preview[ll] = (40, 165, 255)
 
 
-def _draw_perception_preview(preview, perception, frame_w, frame_h):
-    """Draw scaled vehicle boxes, CIPO highlight, and forward corridor onto the Drive debug image."""
+def _draw_perception_preview(preview, perception, frame_w, frame_h, has_ribbon=False):
+    """Draw clean anti-aliased vehicle boxes, CIPO pill badge, and smart corridor onto the preview."""
     ph, pw = preview.shape[:2]
     sx, sy = pw / max(1, frame_w), ph / max(1, frame_h)
-    corridor_color = {"CLEAR": (255, 215, 68), "CAUTION": (48, 184, 255), "BRAKE": (59, 59, 255)}.get(
-        perception.cue, (255, 215, 68)
-    )
-    pts = np.array([(round(x * sx), round(y * sy)) for x, y in perception.corridor], dtype=np.int32)
-    cv2.polylines(preview, [pts], True, corridor_color, 1, cv2.LINE_AA)
+    cue = perception.cue
+    # Hide corridor wireframe during CLEAR cruising when 3D ribbon is already drawn (less clutter);
+    # automatically show it on CAUTION/BRAKE or in non-ribbon detect mode.
+    if perception.corridor and (cue in ("CAUTION", "BRAKE") or not has_ribbon):
+        corridor_color = {"CLEAR": _UI_CYAN, "CAUTION": _UI_AMBER, "BRAKE": _UI_RED}.get(cue, _UI_CYAN)
+        pts = np.array([(round(x * sx), round(y * sy)) for x, y in perception.corridor], dtype=np.int32)
+        _blend_poly_roi(preview, pts, corridor_color, 0.14 if cue == "CLEAR" else 0.22)
+        cv2.polylines(preview, [pts], True, corridor_color, 1, cv2.LINE_AA)
+
     for obj in perception.objects:
         x1, y1, x2, y2 = obj.box
-        p1, p2 = (round(x1 * sx), round(y1 * sy)), (round(x2 * sx), round(y2 * sy))
+        rx1, ry1 = round(x1 * sx), round(y1 * sy)
+        rx2, ry2 = round(x2 * sx), round(y2 * sy)
         if obj.is_cipo:
-            color = (59, 59, 255) if perception.cue == "BRAKE" else (48, 184, 255)
+            color = _UI_RED if cue == "BRAKE" else (_UI_AMBER if cue == "CAUTION" else _UI_CYAN)
             thick = 2
         else:
-            color = (136, 240, 69) if obj.cls_name != "person" else (204, 102, 255)
+            color = (210, 125, 235) if obj.cls_name == "person" else _UI_GREEN
             thick = 1
-        cv2.rectangle(preview, p1, p2, color, thick)
+        cv2.rectangle(preview, (rx1, ry1), (rx2, ry2), color, thick, cv2.LINE_AA)
+
+        # Compact CIPO pill tag only when slowing/braking so normal traffic stays visually calm.
+        if obj.is_cipo and cue in ("CAUTION", "BRAKE"):
+            ttc = f" {obj.ttc_s:.1f}s" if obj.ttc_s is not None else ""
+            tag = f"STOP{ttc}" if cue == "BRAKE" else f"LEAD{ttc}"
+            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1)
+            ty0 = max(2, ry1 - th - 6)
+            _blend_rect_roi(preview, rx1, ty0, rx1 + tw + 8, ty0 + th + 5, color=_UI_CARD, alpha=0.84, border=color)
+            cv2.putText(preview, tag, (rx1 + 4, ty0 + th + 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.34, color, 1, cv2.LINE_AA)
+
+
+def _draw_debug_cockpit(canvas, x0, y0, w, h, speed_kmh, target_speed, steer, throttle, brake,
+                        braking=False, is_shadow=False):
+    """Draw a compact OLED 270-deg digital speedometer + live STR/GAS/BRK bar card in Drive debug."""
+    border_col = _UI_RED if braking else _UI_BORDER
+    cv2.rectangle(canvas, (x0, y0), (x0 + w - 1, y0 + h - 1), _UI_CARD, -1)
+    cv2.rectangle(canvas, (x0, y0), (x0 + w - 1, y0 + h - 1), border_col, 1, cv2.LINE_AA)
+
+    # --- Left half: compact 270-deg OLED digital speedometer arc (0..120 km/h) ---
+    cx, cy = x0 + 44, y0 + 45
+    r = 26
+    max_spd = 120.0
+    a_start, a_span = 135.0, 270.0
+
+    cv2.ellipse(canvas, (cx, cy), (r, r), 0.0, a_start, a_start + a_span, _UI_TRACK, 4, cv2.LINE_AA)
+    for k in range(7):
+        ang = math.radians(a_start + (k / 6.0) * a_span)
+        r_in = r - (5 if k % 2 == 0 else 3)
+        r_out = r + 2
+        p0 = (int(round(cx + math.cos(ang) * r_in)), int(round(cy + math.sin(ang) * r_in)))
+        p1 = (int(round(cx + math.cos(ang) * r_out)), int(round(cy + math.sin(ang) * r_out)))
+        cv2.line(canvas, p0, p1, (118, 108, 98) if k % 2 == 0 else (78, 72, 66), 1, cv2.LINE_AA)
+
+    spd_clamped = float(np.clip(speed_kmh, 0.0, max_spd))
+    frac = spd_clamped / max_spd
+    arc_col = _UI_RED if braking else (_UI_AMBER if spd_clamped >= 75.0 else _UI_CYAN)
+    if frac > 0.008:
+        a_end = a_start + frac * a_span
+        cv2.ellipse(canvas, (cx, cy), (r, r), 0.0, a_start, a_end, arc_col, 3, cv2.LINE_AA)
+        tip_rad = math.radians(a_end)
+        tx = int(round(cx + math.cos(tip_rad) * r))
+        ty = int(round(cy + math.sin(tip_rad) * r))
+        cv2.circle(canvas, (tx, ty), 2, _UI_WHITE, -1, cv2.LINE_AA)
+
+    if target_speed is not None and target_speed >= 1.0:
+        t_rad = math.radians(a_start + float(np.clip(target_speed, 0.0, max_spd)) / max_spd * a_span)
+        px = int(round(cx + math.cos(t_rad) * (r + 1)))
+        py = int(round(cy + math.sin(t_rad) * (r + 1)))
+        cv2.circle(canvas, (px, py), 3, _UI_GREEN, -1, cv2.LINE_AA)
+
+    spd_txt = f"{int(round(spd_clamped)):d}"
+    (dw, dh), _ = cv2.getTextSize(spd_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
+    cv2.putText(canvas, spd_txt, (cx - dw // 2, cy + dh // 2 - 2),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.62, _UI_WHITE, 2, cv2.LINE_AA)
+    (uw, _), _ = cv2.getTextSize("KM/H", cv2.FONT_HERSHEY_SIMPLEX, 0.25, 1)
+    cv2.putText(canvas, "KM/H", (cx - uw // 2, cy + 14),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.25, _UI_MUTED, 1, cv2.LINE_AA)
+    if target_speed is not None:
+        tgt_txt = f"TGT {int(round(max(0.0, target_speed))):d}"
+        (tw, _), _ = cv2.getTextSize(tgt_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.31, 1)
+        t_col = _UI_RED if (braking or target_speed < 5.0) else _UI_GREEN
+        cv2.putText(canvas, tgt_txt, (cx - tw // 2, y0 + h - 7),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.31, t_col, 1, cv2.LINE_AA)
+
+    # Vertical hairline divider between speedo dial and control bars.
+    div_x = x0 + 88
+    cv2.line(canvas, (div_x, y0 + 9), (div_x, y0 + h - 9), _UI_DIVIDER, 1)
+
+    # --- Right half: sleek stacked STR (centered), GAS, and BRK horizontal bars ---
+    bx0, bx1 = div_x + 8, x0 + w - 8
+    bw = max(1, bx1 - bx0)
+    lbl_col = _UI_AMBER if is_shadow else _UI_MUTED
+
+    def _draw_bar(row_y, label, val_txt, draw_fn):
+        cv2.putText(canvas, label, (bx0, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.31, lbl_col, 1, cv2.LINE_AA)
+        (vw, _), _ = cv2.getTextSize(val_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.31, 1)
+        cv2.putText(canvas, val_txt, (bx1 - vw, row_y), cv2.FONT_HERSHEY_SIMPLEX, 0.31, _UI_WHITE, 1, cv2.LINE_AA)
+        by0, by1 = row_y + 4, row_y + 10
+        cv2.rectangle(canvas, (bx0, by0), (bx1, by1), _UI_TRACK, -1)
+        draw_fn(by0, by1)
+
+    def _fill_steer(by0, by1):
+        mid = (bx0 + bx1) // 2
+        sx = int(round(mid + float(np.clip(steer, -1.0, 1.0)) * (bw * 0.5)))
+        cv2.rectangle(canvas, (min(mid, sx), by0), (max(mid, sx), by1), _UI_CYAN, -1)
+        cv2.line(canvas, (mid, by0 - 2), (mid, by1 + 2), _UI_WHITE, 1)
+
+    def _fill_gas(by0, by1):
+        gx = bx0 + int(round(float(np.clip(throttle, 0.0, 1.0)) * bw))
+        if gx > bx0:
+            cv2.rectangle(canvas, (bx0, by0), (gx, by1), _UI_GREEN, -1)
+
+    def _fill_brk(by0, by1):
+        kx = bx0 + int(round(float(np.clip(brake, 0.0, 1.0)) * bw))
+        if kx > bx0:
+            cv2.rectangle(canvas, (bx0, by0), (kx, by1), _UI_RED, -1)
+
+    _draw_bar(y0 + 17, "STR", f"{steer:+.2f}", _fill_steer)
+    _draw_bar(y0 + 46, "GAS", f"{throttle:.2f}", _fill_gas)
+    _draw_bar(y0 + 75, "BRK", f"{brake:.2f}", _fill_brk)
 
 
 def copy_bgr_to_clipboard(bgr_image):
@@ -867,8 +1028,8 @@ def _place_debug_beside(frame_region, canvas_w, canvas_h):
     if _debug_placed or frame_region is None:
         return
     left, top, right, bottom = frame_region
-    # Place to the right of chiaki-ng if there is room on that monitor; otherwise place below.
-    cv2.moveWindow(DEBUG_TITLE, right + 8, max(0, top))
+    # Leave a crisp 12 px gap past chiaki-ng's right border (fits 592 px canvas inside 640 px strip).
+    cv2.moveWindow(DEBUG_TITLE, right + 12, max(0, top))
     _debug_placed = True
 
 
@@ -969,19 +1130,21 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
                overlay=None, frame_region=None, route_info=None, tracker=None,
                perception=None, road=None, snapper=None, shadow=None, human_ctrl=None,
                ai_steer=None, drive_cmd=None, recorder=None):
-    """Render the Drive debug preview window, update the in-game overlay, and pump OpenCV keys."""
+    """Render the dark-glass Drive debug cockpit, update the live overlay, and pump OpenCV keys."""
     global _copied_until, _debug_opened
     # If the user clicked X while pygame/Tkinter pumped Win32 messages earlier in this tick,
     # do NOT call cv2.imshow() again (which would silently recreate the closed window!).
     if _debug_opened and not debug_visible():
         return -1
-    prev_w = 400
+
+    prev_w, prev_h = 376, 212
+    has_ribbon = False
     if frame is None:
-        preview = np.zeros((225, prev_w, 3), dtype=np.uint8)
+        preview = np.full((prev_h, prev_w, 3), _UI_CARD, dtype=np.uint8)
     else:
         height, width = frame.shape[:2]
-        preview = cv2.resize(frame, (prev_w, max(1, round(height * prev_w / width))),
-                             interpolation=cv2.INTER_AREA)
+        prev_h = max(1, round(height * prev_w / width))
+        preview = cv2.resize(frame, (prev_w, prev_h), interpolation=cv2.INTER_AREA)
         preview = cv2.cvtColor(preview, cv2.COLOR_RGB2BGR)
         if road is not None:
             _draw_road_preview(preview, road, width, height,
@@ -993,6 +1156,7 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
         elif road is not None:
             ribbon_steer = road.planned_steer
         if ribbon_steer is not None:
+            has_ribbon = True
             _draw_ground_ribbon_preview(
                 preview,
                 steer=ribbon_steer,
@@ -1002,19 +1166,19 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
                 state=drive_cmd.state if drive_cmd is not None else "CRUISE",
             )
         if perception is not None:
-            _draw_perception_preview(preview, perception, width, height)
+            _draw_perception_preview(preview, perception, width, height, has_ribbon=has_ribbon)
 
-    mode = "ENGAGED" if engaged else "MANUAL"
+    mode = "FSD" if engaged else "MANUAL"
     overlay_player, overlay_target = None, None
-    hud_text = None
     gps_detail = ""
     if capture_ms is None:
         detail = "Waiting for F8" if frame is not None else "Waiting for capture"
     else:
         detail = f"Capture {capture_ms:.1f} ms  |  PC loop {loop_ms:.1f} ms"
 
-    # In GPS modes, place the zoomed minimap in a compact right sidebar so it fits beside chiaki-ng.
+    # In GPS/FSD modes, build the zoomed unobstructed minimap inset for the right sidebar.
     inset = None
+    mm_w, mm_h = 190, 84
     if route:
         gps_detail = "Waiting for capture"
         if frame is not None:
@@ -1033,9 +1197,8 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
                 bend_txt = f" b{route_info.bend:+.0f}" if abs(route_info.bend) >= 12 else ""
                 gps_detail = f"{route_info.state} {route_info.heading:+.0f}d{bend_txt}"
                 if follow and not engaged:
-                    detail = f"{route_info.state} {route_info.heading:+.0f} deg  |  F8 to start"
-                # Start the yellow GPS line outside the player badge (~9 px) so it never paints
-                # over the white player arrow in live preview or recorded session.mp4 videos.
+                    detail = f"{route_info.state} {route_info.heading:+.0f} deg  |  F8 to engage"
+                # Start the yellow GPS line outside the player arrow (~9 px) so arrow stays clean.
                 px, py = route_info.player
                 tx, ty = route_info.target
                 dist_pt = math.hypot(tx - px, ty - py)
@@ -1044,7 +1207,7 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
                     sy_l = round(py + (ty - py) * (9.0 / dist_pt))
                     cv2.line(marked, (sx_l, sy_l), route_info.target, (255, 210, 60), 2, cv2.LINE_AA)
                 cv2.circle(marked, route_info.target, 5, (255, 210, 60), -1, cv2.LINE_AA)
-                # Draw a crisp green car-nose tick when chase-camera lag rotates the player arrow.
+                # Draw crisp green car-nose tick when chase-camera lag rotates the player arrow.
                 if abs(route_info.car_yaw) >= 8.0:
                     rad_y = math.radians(route_info.car_yaw)
                     p_a = (round(px + 9.0 * math.sin(rad_y)), round(py - 9.0 * math.cos(rad_y)))
@@ -1057,69 +1220,130 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
                 left, top, _, _ = minimap_bounds(frame)
                 overlay_player = (left + route_info.player[0], top + route_info.player[1])
                 overlay_target = (left + route_info.target[0], top + route_info.target[1])
-            inset = cv2.cvtColor(cv2.resize(marked, (184, 104), interpolation=cv2.INTER_LINEAR),
+            inset = cv2.cvtColor(cv2.resize(marked, (mm_w, mm_h), interpolation=cv2.INTER_LINEAR),
                                  cv2.COLOR_RGB2BGR)
         if perception is None and not (follow and not engaged):
             detail = gps_detail
 
+    # Compose concise top-pill text + secondary detail line shared across Drive debug & live overlay.
+    cue = perception.cue if perception is not None else "CLEAR"
+    is_stop = (drive_cmd is not None and drive_cmd.state == "STOP_HOLD") or (cue == "BRAKE")
+    if drive_cmd is not None and drive_cmd.state == "ARRIVED":
+        pill_accent, ov_state = _UI_GREEN, "ARRIVED"
+        pill_title = "WAYPOINT ARRIVED"
+    elif is_stop:
+        pill_accent, ov_state = _UI_RED, "BRAKE"
+        pill_title = f"{mode}  |  {drive_cmd.state if drive_cmd is not None else 'BRAKE'}"
+    elif not engaged:
+        pill_accent, ov_state = _UI_AMBER, ("CAUTION" if cue == "CAUTION" else "MANUAL")
+        sub = drive_cmd.state if drive_cmd is not None else (cue if perception is not None else "PREVIEW")
+        pill_title = f"MANUAL  |  {sub}"
+    elif cue == "CAUTION":
+        pill_accent, ov_state = _UI_AMBER, "CAUTION"
+        pill_title = f"FSD  |  {drive_cmd.state if drive_cmd is not None else 'CAUTION'}"
+    else:
+        pill_accent, ov_state = _UI_CYAN, "ENGAGED"
+        pill_title = f"FSD  |  {drive_cmd.state if drive_cmd is not None else 'ACTIVE'}"
+
+    ov_metric = None
     if perception is not None:
         cipo = perception.cipo
         lead_txt = ""
         if cipo is not None:
             ttc = f" {cipo.ttc_s:.1f}s" if cipo.ttc_s is not None else ""
             brk = " BRK" if cipo.brake_lights else ""
-            lead_txt = f" | #{cipo.track_id} y={perception.cipo_prox_y:.2f} w={perception.cipo_width:.2f}{ttc}{brk}"
+            lead_txt = f"  |  CIPO #{cipo.track_id} y={perception.cipo_prox_y:.2f} w={perception.cipo_width:.2f}{ttc}{brk}"
         if drive_cmd is not None:
-            hud_text = (f"{mode} | {drive_cmd.state} | {perception.cue} | "
-                        f"SPD {perception.speed:.0f}/{drive_cmd.target_speed:.0f} | "
-                        f"S{drive_cmd.steer:+.2f} T{drive_cmd.throttle:.2f} B{drive_cmd.brake:.2f}")
-            detail = (f"{drive_cmd.state} ({drive_cmd.reason}) | SPD {perception.speed:3.0f}/"
-                      f"{drive_cmd.target_speed:.0f}{lead_txt}")
+            ov_metric = f"{perception.speed:.0f} / {drive_cmd.target_speed:.0f} km/h"
+            detail = f"{drive_cmd.reason}  |  YOLO {perception.infer_ms:.0f}ms{lead_txt}"
         else:
-            hud_text = f"{mode} | {perception.cue} | SPD {perception.speed:.0f} | YOLO {perception.infer_ms:.0f}ms{lead_txt}"
-            detail = f"{perception.cue} | SPD {perception.speed:4.0f} | {perception.infer_ms:.0f}ms{lead_txt}"
+            ov_metric = f"{perception.speed:.0f} km/h"
+            detail = f"{cue}  |  SPD {perception.speed:.0f} km/h  |  YOLO {perception.infer_ms:.0f}ms{lead_txt}"
     elif drive_cmd is not None:
-        hud_text = f"{mode} | {drive_cmd.state} ({drive_cmd.reason})"
         detail = f"{drive_cmd.state} ({drive_cmd.reason})"
 
-    # Assemble the compact canvas (600 px wide with sidebar, fitting cleanly beside 720p chiaki-ng).
-    banner_h = 50
-    side_w = 200 if route else 0
-    min_side_h = 242 if (route and drive_cmd is not None) else (200 if route else 0)
-    body_h = max(preview.shape[0], min_side_h)
-    canvas = np.full((banner_h + body_h, preview.shape[1] + side_w, 3), 20, dtype=np.uint8)
-    canvas[banner_h:banner_h + preview.shape[0], :preview.shape[1]] = preview
+    # Assemble compact dark-glass canvas (592 x 272 with sidebar, fits cleanly beside 720p chiaki-ng
+    # on a 1920 px monitor without overlapping chiaki-ng's right edge).
+    pad = 6
+    header_h = 48
+    side_w = 198 if route else 0
+    body_h = max(prev_h, 212 if route else prev_h)
+    canvas_w = pad + prev_w + (pad + side_w if route else 0) + pad
+    canvas_h = header_h + pad + body_h + pad
+    canvas = np.full((canvas_h, canvas_w, 3), _UI_BG, dtype=np.uint8)
 
-    if route and inset is not None:
-        sx = preview.shape[1] + 8
-        sy = banner_h + 8
-        canvas[sy:sy + 104, sx:sx + 184] = inset
-        cv2.putText(canvas, gps_detail, (sx, sy + 124), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
-                    (230, 230, 230), 1, cv2.LINE_AA)
-        if route_info is not None and route_info.target is not None:
-            yaw_txt = f"  cam{route_info.car_yaw:+.0f}d" if abs(route_info.car_yaw) >= 6.0 else ""
-            cv2.putText(canvas, f"len {route_info.route_len:.2f}{yaw_txt}", (sx, sy + 144),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (170, 170, 170), 1, cv2.LINE_AA)
-        if perception is not None:
-            cv2.putText(canvas, f"{perception.speed:4.0f} km/h (VO)", (sx, sy + 166),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.43, (130, 235, 150), 1, cv2.LINE_AA)
+    # Top header background & subtle divider line.
+    canvas[:header_h, :] = _UI_HEADER
+    cv2.line(canvas, (0, header_h - 1), (canvas_w - 1, header_h - 1), _UI_DIVIDER, 1)
+
+    # Top-left Tesla-style status pill (dot + concise state).
+    (tw, th), _ = cv2.getTextSize(pill_title, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+    pill_x0, pill_y0, pill_h = pad, 5, 22
+    pill_x1 = min(canvas_w - 155, pill_x0 + 21 + tw + 11)
+    cv2.rectangle(canvas, (pill_x0, pill_y0), (pill_x1, pill_y0 + pill_h), _UI_CARD, -1)
+    cv2.rectangle(canvas, (pill_x0, pill_y0), (pill_x1, pill_y0 + pill_h), pill_accent, 1, cv2.LINE_AA)
+    cv2.circle(canvas, (pill_x0 + 10, pill_y0 + pill_h // 2), 4, pill_accent, -1, cv2.LINE_AA)
+    cv2.putText(canvas, pill_title, (pill_x0 + 20, pill_y0 + 15),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42, _UI_WHITE, 1, cv2.LINE_AA)
+
+    # Secondary muted telemetry line along bottom of header.
+    cv2.putText(canvas, detail[:84], (pad + 2, 41),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.35, _UI_MUTED, 1, cv2.LINE_AA)
+
+    # Left preview viewport with crisp hairline frame.
+    vy0 = header_h + pad
+    canvas[vy0:vy0 + prev_h, pad:pad + prev_w] = preview
+    cv2.rectangle(canvas, (pad, vy0), (pad + prev_w - 1, vy0 + prev_h - 1), _UI_BORDER, 1, cv2.LINE_AA)
+
+    # Right telemetry sidebar: Minimap card (top) + Mini OLED Digital Cockpit (bottom).
+    if route:
+        sx = pad + prev_w + pad
+        mm_card_h = 108
+        cv2.rectangle(canvas, (sx, vy0), (sx + side_w - 1, vy0 + mm_card_h - 1), _UI_CARD, -1)
+        cv2.rectangle(canvas, (sx, vy0), (sx + side_w - 1, vy0 + mm_card_h - 1), _UI_BORDER, 1, cv2.LINE_AA)
+        if inset is not None:
+            canvas[vy0 + 4:vy0 + 4 + mm_h, sx + 4:sx + 4 + mm_w] = inset
+            cv2.rectangle(canvas, (sx + 4, vy0 + 4), (sx + 4 + mm_w - 1, vy0 + 4 + mm_h - 1),
+                          _UI_DIVIDER, 1, cv2.LINE_AA)
+
+        # Compact minimap footer: left = GPS state/heading, right = YOLOP lane or car_yaw.
+        foot_y = vy0 + mm_card_h - 6
+        cv2.putText(canvas, gps_detail[:20], (sx + 6, foot_y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.34, _UI_WHITE, 1, cv2.LINE_AA)
+        right_tag = ""
+        right_col = _UI_MUTED
         if road is not None:
-            edge_tag = "2L" if road.dual_edge else "1L"
-            off_txt = f"lane {road.lane_offset:+.2f} {edge_tag}" if road.lane_offset is not None else "lane --"
-            cv2.putText(canvas, f"{off_txt} | {road.infer_ms:.0f}ms", (sx, sy + 186),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.39, (80, 220, 255), 1, cv2.LINE_AA)
-        if drive_cmd is not None:
-            cmd_color = (130, 235, 150) if engaged else (220, 200, 110)
-            cv2.putText(canvas, f"S{drive_cmd.steer:+.2f} T{drive_cmd.throttle:.2f} B{drive_cmd.brake:.2f}",
-                        (sx, sy + 208), cv2.FONT_HERSHEY_SIMPLEX, 0.40, cmd_color, 1, cv2.LINE_AA)
-            cv2.putText(canvas, f"FSD: {drive_cmd.state}", (sx, sy + 228),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, cmd_color, 1, cv2.LINE_AA)
+            e_tag = "2L" if road.dual_edge else "1L"
+            right_tag = f"{e_tag} {road.lane_offset:+.2f}" if road.lane_offset is not None else "lane --"
+            right_col = _UI_CYAN
+        elif route_info is not None and abs(route_info.car_yaw) >= 6.0:
+            right_tag = f"yaw {route_info.car_yaw:+.0f}d"
+            right_col = _UI_GREEN
+        if right_tag:
+            (rw, _), _ = cv2.getTextSize(right_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.33, 1)
+            cv2.putText(canvas, right_tag, (sx + side_w - 6 - rw, foot_y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.33, right_col, 1, cv2.LINE_AA)
 
-    mode_label = f"{mode} | {drive_cmd.state}" if drive_cmd is not None else mode
-    cv2.putText(canvas, mode_label, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.52,
-                (130, 235, 150) if engaged else (230, 230, 230), 1, cv2.LINE_AA)
-    cv2.putText(canvas, detail, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.43,
-                (230, 230, 230), 1, cv2.LINE_AA)
+        # Bottom card: Mini OLED digital speedometer arc + live STR/GAS/BRK bars (flush with viewport).
+        cockpit_y0 = vy0 + mm_card_h + 6
+        cockpit_h = max(96, body_h - mm_card_h - 6)
+        spd_val = perception.speed if perception is not None else 0.0
+        tgt_val = drive_cmd.target_speed if drive_cmd is not None else None
+        if drive_cmd is not None:
+            c_steer, c_thr, c_brk = drive_cmd.steer, drive_cmd.throttle, drive_cmd.brake
+            is_shadow = not engaged
+        elif human_ctrl is not None:
+            c_steer, c_thr, c_brk = human_ctrl
+            is_shadow = True
+        else:
+            c_steer, c_thr, c_brk = 0.0, 0.0, 0.0
+            is_shadow = True
+        _draw_debug_cockpit(
+            canvas, sx, cockpit_y0, side_w, cockpit_h,
+            speed_kmh=spd_val, target_speed=tgt_val,
+            steer=c_steer, throttle=c_thr, brake=c_brk,
+            braking=is_stop, is_shadow=is_shadow,
+        )
 
     if snapper is not None:
         snapper.maybe_save(canvas, perception)
@@ -1162,21 +1386,29 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
             "human_brk": h_b,
         })
 
-    # Check global F6 screenshot-to-clipboard hotkey before drawing the transient "COPIED!" badge.
+    # Check global F6 screenshot-to-clipboard hotkey before drawing the transient "COPIED!" chip.
     copied_now = pressed(COPY_KEY)
     if copied_now and copy_bgr_to_clipboard(canvas):
         _copied_until = time.perf_counter() + 1.0
         print("[COPIED] Drive debug copied to clipboard (Ctrl+V to paste)")
 
-    if recorder is not None:
-        cv2.circle(canvas, (canvas.shape[1] - 146, 15), 4, (59, 59, 255), -1, cv2.LINE_AA)
-        cv2.putText(canvas, "REC", (canvas.shape[1] - 137, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.42,
-                    (59, 59, 255), 1, cv2.LINE_AA)
-
+    # Sleek top-right action chips (`F6: Copy SS` / `COPIED!` + optional `REC` badge).
     badge = "COPIED!" if time.perf_counter() < _copied_until else "F6: Copy SS"
-    badge_color = (130, 235, 150) if badge == "COPIED!" else (140, 140, 140)
-    cv2.putText(canvas, badge, (canvas.shape[1] - 96, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.43,
-                badge_color, 1, cv2.LINE_AA)
+    badge_col = _UI_GREEN if badge == "COPIED!" else _UI_MUTED
+    (bw, _), _ = cv2.getTextSize(badge, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)
+    bx1 = canvas_w - pad
+    bx0 = bx1 - (bw + 12)
+    cv2.rectangle(canvas, (bx0, 5), (bx1, 27), _UI_CARD, -1)
+    cv2.rectangle(canvas, (bx0, 5), (bx1, 27), _UI_GREEN if badge == "COPIED!" else _UI_BORDER, 1, cv2.LINE_AA)
+    cv2.putText(canvas, badge, (bx0 + 6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.35, badge_col, 1, cv2.LINE_AA)
+
+    if recorder is not None:
+        rx1 = bx0 - 6
+        rx0 = rx1 - 46
+        cv2.rectangle(canvas, (rx0, 5), (rx1, 27), _UI_CARD, -1)
+        cv2.rectangle(canvas, (rx0, 5), (rx1, 27), _UI_RED, 1, cv2.LINE_AA)
+        cv2.circle(canvas, (rx0 + 9, 16), 3, _UI_RED, -1, cv2.LINE_AA)
+        cv2.putText(canvas, "REC", (rx0 + 17, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.35, _UI_RED, 1, cv2.LINE_AA)
 
     cv2.imshow(DEBUG_TITLE, canvas)
     _debug_opened = True
@@ -1201,9 +1433,13 @@ def show_debug(frame, capture_ms=None, loop_ms=None, route=False, follow=False,
             if len(c_pts) >= 2:
                 road_path = c_pts
                 road_rails = (l_pts, r_pts)
-        overlay.update(frame_region, overlay_player, overlay_target,
-                       perception=perception, hud=hud_text,
-                       road_path=road_path, road_rails=road_rails)
+        overlay.update(
+            frame_region, overlay_player, overlay_target,
+            perception=perception, hud=pill_title,
+            road_path=road_path, road_rails=road_rails,
+            car_yaw=route_info.car_yaw if route_info is not None else 0.0,
+            hud_metric=ov_metric, hud_state=ov_state,
+        )
 
     # Pump OpenCV's Win32 message queue and forward function-key presses if Drive debug has focus.
     key = cv2.waitKeyEx(1)
@@ -1304,6 +1540,8 @@ def route_preview(cam, hwnd, overlay, tracker=None, detector=None, road_seg=None
             recorder.close()
         if infer_ms:
             stats("YOLO inference", infer_ms)
+        if policy_ms:
+            stats("Neural policy", policy_ms)
         if road_ms:
             stats("YOLOP road seg", road_ms)
         if shadow is not None:
@@ -1386,30 +1624,49 @@ def follow_test(cam, hwnd, overlay=None, seconds=FOLLOW_SECONDS, tracker=None,
 
 
 def fsd_loop(cam, hwnd, overlay, tracker, detector, road_seg, controller,
-             dualsense=None, shadow=None, auto_record=False, record_tag="fsd"):
-    """Milestone 4 continuous 20 Hz FSD loop (starts in Manual shadow mode; F8 engages live control).
+             policy=None, dualsense=None, shadow=None, auto_record=False, record_tag="fsd",
+             demo_preset=None, free_roam=False):
+    """Continuous 20 Hz FSD loop (starts in Manual shadow mode; F8 engages live control).
 
-    Runs GPS tracking, YOLO11n CIPO perception, optional YOLOP lane/road segmentation, and
-    DrivingController continuously in both MANUAL and ENGAGED states.
-    Recording lifecycle:
-      - With --record: automatically starts a fresh recording on F8 engage and finalizes the MP4
-        immediately when the route arrives or disengages (ready to review without closing the app).
-      - Press F9 anytime to manually start or stop recording (works in both Manual and Engaged).
+    Supports two lateral/longitudinal planners:
+      - Modular M4 (policy=None): GPS + YOLOP lanes + DrivingController state machine.
+      - Hybrid Neural M6 (policy=NeuralPolicyRunner): end-to-end neural policy drives steering,
+        throttle, and normal braking, while YOLO11n + progressive CIPO stays active underneath as
+        a hard emergency-braking guardrail (`STOP_HOLD`) plus anti-reverse protection.
+    Optionally records crisp 1280x720 1.0x real-time showcase MP4s when `demo_preset` is set.
     """
-    from controller import play_chime
+    from controller import DriveCommand, play_chime
     from override import SessionRecorder
+    DemoRecorder = None
+    render_demo_frame = None
+    if demo_preset is not None:
+        from demo_recorder import DemoRecorder, render_demo_frame
 
     global quit_flag
-    rec_hint = "auto-rec on F8 | F9 manual rec" if auto_record else "F9 manual rec"
-    print(f"FSD ({controller.profile.name} profile) ready in MANUAL shadow mode.")
+    rec_hint = f"HD 720p demo ({demo_preset}) on F8/F9" if demo_preset else (
+        "auto-rec on F8 | F9 manual rec" if auto_record else "F9 manual rec"
+    )
+    mode_tag = "HYBRID NEURAL + YOLO CIPO" if policy is not None else f"{controller.profile.name} modular"
+    demo_mode_label = (f"NEURAL {policy.arch.upper()}" if policy is not None else "MODULAR M4")
+    print(f"FSD ({mode_tag}) ready in MANUAL shadow mode.")
     print(f"Verify live signals first -> F8 engage | F7/DualSense disengage | {rec_hint} | F6 copy SS | F12 overlay")
 
-    infer_ms, road_ms, tick_ms = [], [], []
+    infer_ms, road_ms, policy_ms, tick_ms = [], [], [], []
     was_engaged = False
     recorder = None
+    demo_rec = None
+    demo_manual = False
+    demo_tail_until = 0.0
+    demo_banner = None
+    demo_banner_until = 0.0
     manual_rec = False
     last_vp = None
     last_steer = 0.0
+    last_car_yaw = 0.0
+    neural_moved = False
+    neural_stuck_since = None
+    neural_idle_since = None
+    neural_nudge_until = 0.0
 
     def _stop_rec():
         nonlocal recorder, manual_rec
@@ -1418,27 +1675,56 @@ def fsd_loop(cam, hwnd, overlay, tracker, detector, road_seg, controller,
             recorder = None
         manual_rec = False
 
+    def _stop_demo():
+        nonlocal demo_rec, demo_manual, demo_tail_until
+        if demo_rec is not None:
+            demo_rec.close()
+            demo_rec = None
+        demo_manual = False
+        demo_tail_until = 0.0
+
     try:
         while not quit_flag:
             t0 = time.perf_counter()
             clip_saved = False
             stop_auto_rec = False
 
-            # Manual F9 toggle starts or finalizes a session recording at any time.
+            # Manual F9 toggle starts or finalizes a session / 720p HD demo recording at any time.
             if pressed(REC_KEY):
-                if recorder is None:
-                    recorder = SessionRecorder(tag=f"{record_tag}_manual", fps=float(HZ))
-                    manual_rec = True
+                if demo_preset is not None:
+                    if demo_rec is None:
+                        demo_rec = DemoRecorder(preset=demo_preset, fps=float(HZ))
+                        demo_manual = True
+                        demo_tail_until = 0.0
+                    else:
+                        _stop_demo()
                 else:
-                    _stop_rec()
+                    if recorder is None:
+                        recorder = SessionRecorder(tag=f"{record_tag}_manual", fps=float(HZ))
+                        manual_rec = True
+                    else:
+                        _stop_rec()
 
             # Detect F8 engage / external F7 or watchdog disengage transitions for audio cues, clips, and auto-rec.
             if engaged and not was_engaged:
                 controller.reset()
+                if policy is not None:
+                    policy.reset()
+                last_car_yaw = 0.0
+                neural_moved = False
+                neural_stuck_since = None
+                neural_idle_since = None
+                neural_nudge_until = 0.0
+                demo_banner = None
+                demo_banner_until = 0.0
+                demo_tail_until = 0.0
                 play_chime("engage")
                 if auto_record and recorder is None:
                     recorder = SessionRecorder(tag=record_tag, fps=float(HZ))
                     manual_rec = False
+                if demo_preset is not None and demo_rec is None:
+                    demo_rec = DemoRecorder(preset=demo_preset, fps=float(HZ))
+                    demo_manual = False
             elif not engaged and was_engaged:
                 play_chime("disengage")
                 if shadow is not None:
@@ -1446,6 +1732,8 @@ def fsd_loop(cam, hwnd, overlay, tracker, detector, road_seg, controller,
                     clip_saved = True
                 if recorder is not None and not manual_rec:
                     stop_auto_rec = True
+                if demo_rec is not None and not demo_manual:
+                    demo_tail_until = t0 + 2.2
             was_engaged = engaged
 
             # Instant physical DualSense takeover while engaged (always checked before sending input).
@@ -1458,31 +1746,201 @@ def fsd_loop(cam, hwnd, overlay, tracker, detector, road_seg, controller,
                         shadow.save_clip(f"dualsense_{why}")
                     was_engaged = False
                     clip_saved = True
+                    demo_banner = f"DUALSENSE {why.upper()} OVERRIDE  |  MANUAL"
+                    demo_banner_until = t0 + 2.5
                     if recorder is not None and not manual_rec:
                         stop_auto_rec = True
+                    if demo_rec is not None and not demo_manual:
+                        demo_tail_until = t0 + 2.5
 
             # Grab latest frame (fresh=False prevents stationary scenes from tripping the 300 ms watchdog).
             frame = debug_frame(cam, hwnd, fresh=False)
-            info = tracker.update(minimap_crop(frame)) if frame is not None else None
-            perc, road_res = None, None
+            mm_raw = minimap_crop(frame) if frame is not None else None
+            info = tracker.update(mm_raw) if mm_raw is not None else None
+            perc, road_res, pol_res = None, None, None
             in_game = frame is not None and tracker.in_gameplay
             if in_game:
                 heading = info.heading if (info is not None and info.heading is not None) else 0.0
                 bend = info.bend if info is not None else 0.0
-                perc = detector.step(frame, heading_deg=heading, bend_deg=bend, vp=last_vp, steer=last_steer)
+                yaw_now = info.car_yaw if info is not None else 0.0
+                perc = detector.step(frame, heading_deg=heading, bend_deg=bend, vp=last_vp,
+                                     steer=last_steer, car_yaw=yaw_now)
                 infer_ms.append(perc.infer_ms)
+                if policy is not None and mm_raw is not None:
+                    pol_res = policy.step(
+                        frame, mm_raw,
+                        heading_deg=info.heading if info is not None else None,
+                        bend_deg=bend,
+                        car_yaw_deg=info.car_yaw if info is not None else 0.0,
+                        speed_kmh=perc.speed if perc is not None else 0.0,
+                    )
+                    policy_ms.append(pol_res.infer_ms)
                 if road_seg is not None:
                     road_res = road_seg.step(frame, heading_deg=heading, bend_deg=bend)
                     last_vp = road_res.vp
                     road_ms.append(road_res.infer_ms)
 
             # Plan the next lateral + longitudinal command even in Manual so Drive debug previews it live.
+            allow_no_gps = bool(free_roam or (policy is not None and policy.arch == "v4"))
             cmd = controller.step(
                 info, perc, road=road_res,
                 frame_shape=frame.shape if frame is not None else None,
                 in_gameplay=in_game, now=t0,
+                check_stuck=(policy is None),
+                allow_no_gps=allow_no_gps,
             )
-            last_steer = cmd.steer if in_game else 0.0
+            # Hybrid Neural Policy mode: let the learned policy drive while keeping DrivingController
+            # for safety termination (pause, route lost, U-turn, ARRIVED) and YOLO CIPO emergency veto.
+            if policy is not None and pol_res is not None:
+                if cmd.state in ("HOLD", "ARRIVED"):
+                    pass  # keep safety release / clean waypoint arrival stop
+                elif cmd.state == "STOP_HOLD":
+                    # Reset neural stuck/idle timers while CIPO holds us stopped so resuming from
+                    # a 4s traffic stop never immediately fires a stale `stuck / wedged` disengage!
+                    neural_stuck_since = None
+                    neural_idle_since = None
+                    # Hard YOLO CIPO emergency braking guardrail overrides neural throttle/brake.
+                    cmd = DriveCommand(
+                        state="STOP_HOLD",
+                        steer=float(np.clip(pol_res.steer * 0.5, -0.5, 0.5)),
+                        throttle=0.0,
+                        brake=cmd.brake,
+                        target_speed=0.0,
+                        reason="CIPO emergency veto",
+                    )
+                else:
+                    # Latency-safe speed & corner-traction governor for ~300 ms Chiaki-ng lag:
+                    # keeps 100% of V1's neural steering and red-light/traffic stops (never adds
+                    # gas when V1 wants T=0), while preventing 80-105 km/h corner entries and
+                    # 90%-throttle mid-turn RWD powerslides.
+                    spd_now = perc.speed if perc is not None else 0.0
+                    turn_deg = max(abs(heading), abs(bend))
+                    cipo_clear = (perc is None) or (perc.cipo is None)
+                    # Slow cleanly ahead of sharp 90-deg turns (~22 km/h) and keep city straightaways
+                    # within a latency-safe 46 km/h envelope so ~300 ms Chiaki lag never blows past
+                    # downtown turn apexes or scrapes walls.
+                    if turn_deg >= 38.0 or abs(bend) >= 28.0 or abs(pol_res.steer) >= 0.45:
+                        spd_cap, thr_cap = 22.0, 0.34
+                    elif turn_deg >= 24.0 or abs(pol_res.steer) >= 0.25:
+                        spd_cap, thr_cap = 32.0, 0.42
+                    elif cipo_clear and turn_deg < 16.0 and abs(pol_res.steer) < 0.20:
+                        spd_cap = max(controller.profile.cruise_speed, 46.0)
+                        if controller.profile.name == "assertive":
+                            spd_cap = max(spd_cap, 56.0)
+                        thr_cap = 0.54
+                    else:
+                        spd_cap, thr_cap = max(controller.profile.cruise_speed, 40.0), 0.48
+
+                    n_steer = pol_res.steer
+                    # Pre-intersection curb-cut guard: when a GPS route is active and the road ahead
+                    # is still straight (`|heading| < 18 deg` before reaching the corner), cap steer
+                    # at ±0.30 so a large upcoming `bend` never cuts over the curb 40 ft early.
+                    if (info is not None and info.heading is not None
+                            and abs(info.heading) < 18.0 and abs(info.car_yaw) < 15.0):
+                        n_steer = float(np.clip(n_steer, -0.30, 0.30))
+                    n_brk = pol_res.brake
+                    if pol_res.target_speed is not None:
+                        # V3 speed-target mode: smoothly track V3's learned desired speed up to
+                        # `thr_cap` (bypassing chill's 0.45 ceiling on empty straightaways) so it
+                        # coasts from 60->26 km/h into bends AND launches briskly from 0->60 km/h.
+                        eff_tgt = min(pol_res.target_speed, spd_cap)
+                        if eff_tgt < 5.0:
+                            n_thr = 0.0
+                        else:
+                            spd_err = eff_tgt - spd_now
+                            if spd_err > -8.0:
+                                n_thr = float(np.clip(0.22 + spd_err * 0.018, 0.0, thr_cap))
+                            else:
+                                n_thr = 0.0
+                        n_reason = f"v3 {pol_res.infer_ms:.0f}ms tgt={pol_res.target_speed:.0f}"
+                    else:
+                        eff_tgt = spd_cap
+                        n_thr = min(pol_res.throttle, thr_cap)
+                        n_reason = f"neural {pol_res.infer_ms:.0f}ms"
+                    # Close-CAUTION bumper guard: prevent creeping into a stopped car's bumper right
+                    # ahead (y2/h >= 0.57 when stopped, or >= 0.54 while rolling), without freezing
+                    # 3 car-lengths back behind distant LEAD cars (y2/h ~ 0.52).
+                    if perc is not None and perc.cue == "CAUTION" and perc.cipo is not None and frame is not None:
+                        cipo_y_norm = perc.cipo.box[3] / max(1, frame.shape[0])
+                        if cipo_y_norm >= 0.57 or (spd_now >= 6.0 and cipo_y_norm >= 0.54):
+                            n_thr = 0.0
+                    cur_yaw = info.car_yaw if info is not None else 0.0
+                    cam_whipping = abs(cur_yaw - last_car_yaw) >= 3.5
+                    last_car_yaw = cur_yaw
+                    if spd_now > spd_cap + 4.0 and not cam_whipping:
+                        n_thr = 0.0
+                    if (not cam_whipping) and spd_now > spd_cap + 6.0 and (turn_deg >= 32.0 or abs(n_steer) >= 0.35):
+                        # Real proportional corner-entry braking so sharp 90-deg turns enter at
+                        # ~24-28 km/h instead of 50+ km/h under ~300 ms stream latency (suppressed
+                        # during rapid chase-camera snapbacks that briefly spike Radial VO).
+                        trim = float(np.clip((spd_now - spd_cap - 6.0) * 0.022, 0.22, 0.62))
+                        n_brk = max(n_brk, trim)
+                    # Proportional big-angle recovery floor: when car_yaw-damped GPS heading is
+                    # >=36..55 deg off the street (the gap between green car-nose & yellow GPS),
+                    # guarantee enough real GTA steering lock to pull off a curb/median even if
+                    # out-of-distribution sidewalk visuals make the neural net timid.
+                    if info is not None and info.heading is not None and abs(info.heading) >= 36.0:
+                        ah = abs(info.heading)
+                        turn_sign = 1.0 if info.heading > 0.0 else -1.0
+                        if ah >= 55.0:
+                            min_commit = 0.54
+                        elif ah >= 45.0:
+                            min_commit = 0.42
+                        else:
+                            min_commit = 0.24
+                        if n_steer * turn_sign < min_commit:
+                            n_steer = turn_sign * min_commit
+                    # GTA anti-reverse guard: never hold L2 brake once nearly stopped.
+                    if n_brk > 0.0 and spd_now <= controller.STOP_SPEED_THRESH:
+                        n_brk = 0.0
+                    if n_brk >= 0.15:
+                        n_thr = 0.0
+                    # Anti-inertia creep nudge (V1/V2 fallback only; V3 uses learned target_speed).
+                    cipo_clear = (perc is None) or (perc.cipo is None)
+                    if pol_res.target_speed is None:
+                        if engaged and spd_now < 1.5 and n_thr < 0.08 and n_brk < 0.10 and cipo_clear:
+                            if neural_idle_since is None:
+                                neural_idle_since = t0
+                            elif (t0 - neural_idle_since) >= 2.5:
+                                neural_nudge_until = t0 + 0.60
+                                neural_idle_since = None
+                        else:
+                            neural_idle_since = None
+                        if engaged and t0 < neural_nudge_until and cipo_clear and n_brk < 0.10:
+                            n_thr = max(n_thr, 0.24)
+                            n_reason = "neural creep nudge"
+
+                    # True neural stuck/wedged cutoff: only triggers when the ACTUAL neural throttle
+                    # is pinned >=0.30 at ~0 km/h for 4.0s (never while cleanly waiting at T=0.00).
+                    if spd_now >= 4.0:
+                        neural_moved = True
+                    if engaged and neural_moved and n_thr >= 0.30 and spd_now < 1.5:
+                        if neural_stuck_since is None:
+                            neural_stuck_since = t0
+                        elif (t0 - neural_stuck_since) >= controller.STUCK_TIMEOUT_S:
+                            neural_stuck_since = None
+                            cmd = DriveCommand(
+                                state="HOLD", steer=0.0, throttle=0.0, brake=0.0, target_speed=0.0,
+                                reason="stuck / wedged", release_reason="vehicle stuck (0 km/h under throttle)",
+                            )
+                        else:
+                            cmd = DriveCommand(
+                                state="NEURAL", steer=n_steer, throttle=n_thr, brake=n_brk,
+                                target_speed=eff_tgt, reason=n_reason,
+                            )
+                    else:
+                        neural_stuck_since = None
+                        cmd = DriveCommand(
+                            state="NEURAL", steer=n_steer, throttle=n_thr, brake=n_brk,
+                            target_speed=eff_tgt, reason=n_reason,
+                        )
+            # Keep CIPO corridor aligned with our *intended* turn path (not STOP_HOLD-halved steer,
+            # which otherwise snaps the corridor straight back onto an oncoming car we were turning
+            # away from and deadlocks STOP_HOLD).
+            if policy is not None and pol_res is not None and cmd.state == "STOP_HOLD":
+                last_steer = float(np.clip(pol_res.steer, -0.85, 0.85))
+            else:
+                last_steer = cmd.steer if in_game else 0.0
 
             # Transmit to the virtual Xbox pad ONLY while engaged and cleared by safety checks.
             if engaged:
@@ -1520,6 +1978,19 @@ def fsd_loop(cam, hwnd, overlay, tracker, detector, road_seg, controller,
                 shadow=shadow, human_ctrl=human_ctrl, ai_steer=cmd.steer,
                 drive_cmd=cmd, recorder=recorder,
             )
+            # Push crisp 1280x720 real-time demo frame to the background encoder when active.
+            if demo_rec is not None and frame is not None:
+                active_banner = demo_banner if t0 < demo_banner_until else None
+                no_wp_now = (policy is not None) and (info is None or info.heading is None)
+                cur_label = f"{demo_mode_label} FREE-ROAM" if no_wp_now else demo_mode_label
+                demo_bgr = render_demo_frame(
+                    frame, preset=demo_preset, mm_rgb=mm_raw, info=info, perc=perc,
+                    road_res=road_res, cmd=cmd, pol_res=pol_res, engaged=engaged,
+                    mode_label=cur_label, override_banner=active_banner,
+                )
+                demo_rec.push(demo_bgr, timestamp=t0)
+                if demo_tail_until > 0.0 and t0 >= demo_tail_until:
+                    _stop_demo()
             # Finalize auto-recording right after capturing the disengage/arrival frame so MP4 is ready immediately.
             if stop_auto_rec:
                 _stop_rec()
@@ -1532,8 +2003,11 @@ def fsd_loop(cam, hwnd, overlay, tracker, detector, road_seg, controller,
             time.sleep(max(0.0, 1 / HZ - elapsed))
     finally:
         _stop_rec()
+        _stop_demo()
         if infer_ms:
             stats("YOLO inference", infer_ms)
+        if policy_ms:
+            stats("Neural policy", policy_ms)
         if road_ms:
             stats("YOLOP road seg", road_ms)
         if tick_ms:
@@ -1639,6 +2113,12 @@ def main():
                     help="skip YOLOP lane segmentation in fsd mode (fast ~18 ms GPS + YOLO CIPO A/B mode)")
     ap.add_argument("--record", action="store_true",
                     help="record the full fsd/detect session as MP4 + trace.csv in data/recordings/sessions/")
+    ap.add_argument("--demo-record", choices=["hero", "cipo", "modular", "neural"], default=None,
+                    help="record crisp 1280x720 1.0x real-time showcase MP4s to data/demos/ (F8 auto / F9 manual)")
+    ap.add_argument("--policy", default=None, metavar="CKPT",
+                    help="path to trained NavDrivingPolicy .pt checkpoint for hybrid neural FSD mode")
+    ap.add_argument("--free-roam", action="store_true",
+                    help="allow neural FSD to cruise without a GPS waypoint (auto-enabled for policy_v4)")
     ap.add_argument("--snap-mode", choices=["cue", "green"], default="cue",
                     help="auto-snapshot trigger in detect mode: 'cue' (CAUTION/BRAKE) or 'green' (any green box)")
     ap.add_argument("--trials", type=int, default=10)
@@ -1705,16 +2185,24 @@ def main():
             from perception import Perception
 
             detector = Perception(weights=args.weights, filter_ego=not args.hood_cam)
+            policy_runner = None
             road_seg = None
-            if not args.no_lanes:
+            if args.policy:
+                from policy import NeuralPolicyRunner
+                policy_runner = NeuralPolicyRunner(args.policy)
+            elif not args.no_lanes:
                 from road import RoadSegmenter
                 road_seg = RoadSegmenter(chase_cam=not args.hood_cam)
             controller = DrivingController(profile=args.profile, allow_nudge=not args.no_nudge)
-            suffix = "_nolanes" if args.no_lanes else ""
-            rec_tag = f"fsd_{args.profile}{suffix}"
+            if args.policy:
+                rec_tag = f"fsd_neural_{os.path.splitext(os.path.basename(args.policy))[0]}"
+            else:
+                suffix = "_nolanes" if args.no_lanes else ""
+                rec_tag = f"fsd_{args.profile}{suffix}"
             fsd_loop(cam, hwnd, overlay, tracker=tracker, detector=detector, road_seg=road_seg,
-                     controller=controller, dualsense=dualsense, shadow=shadow,
-                     auto_record=args.record, record_tag=rec_tag)
+                     controller=controller, policy=policy_runner, dualsense=dualsense, shadow=shadow,
+                     auto_record=args.record, record_tag=rec_tag, demo_preset=args.demo_record,
+                     free_roam=args.free_roam)
             return
 
         # Wait in Manual until F8 engages (keeping Drive debug and the overlay live while waiting).

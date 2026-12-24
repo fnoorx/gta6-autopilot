@@ -161,9 +161,9 @@ def _find_passable_gap(road, perception, frame_w, frame_h):
 class DrivingController:
     """Stateful 20 Hz rule-based FSD planner combining GPS, YOLOP lanes, and YOLO CIPO cues."""
 
-    # Timing and GTA-specific thresholds (speeds in ~km/h from Radial Visual Odometry).
-    STOP_SPEED_THRESH = 10.0     # release L2 early (~300 ms lag) so GTA never shifts into reverse
-    MAX_BRAKE_PULSE_S = 0.70     # max continuous L2 hold while stopping before releasing to avoid reverse
+    # Timing and GTA-specific thresholds (speeds in ~km/h from snappy Radial Visual Odometry).
+    STOP_SPEED_THRESH = 3.5      # release L2 once nearly stopped so GTA never shifts into reverse
+    MAX_BRAKE_PULSE_S = 0.85     # max continuous L2 hold once slow (<12 km/h) to avoid reverse
     CLEAR_RESUME_S = 0.40        # seconds CIPO must stay non-BRAKE before leaving STOP_HOLD
     CREEP_RESUME_S = 1.20        # seconds to ease forward in CREEP after a full stop
     NUDGE_WAIT_S = 1.20          # seconds stopped/slow behind a blocker before checking car-fit green gap
@@ -284,12 +284,12 @@ class DrivingController:
             if self._brake_start_t is None:
                 self._brake_start_t = t
                 self._brake_entry_speed = speed
-            # Scale L2 pulse duration and strength by entry speed: from SPD 12 a quick 0.22s tap
-            # stops the car without reversing; from SPD 45+ allow up to MAX_BRAKE_PULSE_S (0.70s).
+            # Scale L2 pulse duration and strength by entry speed: from SPD 5-12 a crisp ~0.18-0.25s
+            # tap stops a creep dead without reversing; never cut braking early while still >=12 km/h!
             spd_frac = float(np.clip((self._brake_entry_speed - self.STOP_SPEED_THRESH) / 36.0, 0.0, 1.0))
-            max_hold_s = 0.18 + (self.MAX_BRAKE_PULSE_S - 0.18) * spd_frac
-            if (t - self._brake_start_t) >= max_hold_s:
-                # Car is already stopped (or nearly stopped) on PS5; coast instead of reversing!
+            max_hold_s = 0.16 + (self.MAX_BRAKE_PULSE_S - 0.16) * spd_frac
+            if (t - self._brake_start_t) >= max_hold_s and speed < 12.0:
+                # Car is nearly stopped on PS5; coast instead of shifting into reverse.
                 return 0.0, 0.0
             peak_brk = 0.75 if hard_brake else 0.55
             brk = float(np.clip(0.32 + (peak_brk - 0.32) * spd_frac, 0.32, peak_brk))
@@ -309,7 +309,7 @@ class DrivingController:
         return 0.0, 0.0
 
     def step(self, route_info, perception, road=None, frame_shape=None,
-             in_gameplay=True, now=None):
+             in_gameplay=True, now=None, check_stuck=True, allow_no_gps=False):
         """Compute one 20 Hz DriveCommand from current GPS, YOLO, and YOLOP perception outputs."""
         t = time.perf_counter() if now is None else now
         speed = perception.speed if perception is not None else 0.0
@@ -323,46 +323,53 @@ class DrivingController:
             return DriveCommand(state="HOLD", reason="paused/menu", release_reason="game paused / menu")
 
         if route_info is None or route_info.state == "LOST":
-            self._last_steer = 0.0
-            return DriveCommand(state="HOLD", reason="route lost", release_reason="GPS route lost")
-
-        if route_info.state == "UTURN":
-            # Debounce UTURN for 3 ticks (~0.15 s) so a 1-frame turquoise water or icon glitch
-            # under an overpass never kills a run, while real missed turns still disengage cleanly.
-            self._uturn_ticks += 1
-            if self._uturn_ticks >= self.UTURN_DEBOUNCE_TICKS:
+            if not allow_no_gps:
                 self._last_steer = 0.0
-                return DriveCommand(state="HOLD", reason="U-turn needed",
-                                    release_reason="GPS route behind car (U-turn needed)")
-            return DriveCommand(state=self.state, steer=self._last_steer * 0.5,
-                                throttle=0.0, brake=0.0, target_speed=0.0,
-                                reason="UTURN check")
-        self._uturn_ticks = 0
+                return DriveCommand(state="HOLD", reason="route lost", release_reason="GPS route lost")
+            heading, bend = 0.0, 0.0
+            self._uturn_ticks = 0
+            self._arrived_since_t = None
+        else:
+            if route_info.state == "UTURN":
+                # Debounce UTURN for 3 ticks (~0.15 s) so a 1-frame turquoise water or icon glitch
+                # under an overpass never kills a run, while real missed turns still disengage cleanly.
+                self._uturn_ticks += 1
+                if self._uturn_ticks >= self.UTURN_DEBOUNCE_TICKS:
+                    self._last_steer = 0.0
+                    return DriveCommand(state="HOLD", reason="U-turn needed",
+                                        release_reason="GPS route behind car (U-turn needed)")
+                return DriveCommand(state=self.state, steer=self._last_steer * 0.5,
+                                    throttle=0.0, brake=0.0, target_speed=0.0,
+                                    reason="UTURN check")
+            self._uturn_ticks = 0
 
-        if route_info.state == "ARRIVED":
-            # Pull cleanly to a stop at the waypoint, then release without reversing.
-            if self._arrived_since_t is None:
-                self._arrived_since_t = t
-            throttle, brake = self._speed_control(speed, 0.0, hard_brake=False, now=t)
-            done = speed <= self.STOP_SPEED_THRESH or (t - self._arrived_since_t) >= self.ARRIVED_HOLD_S
-            return DriveCommand(
-                state="ARRIVED",
-                steer=self._smooth_steer(0.0, speed),
-                throttle=throttle,
-                brake=brake,
-                target_speed=0.0,
-                reason="waypoint reached",
-                release_reason="waypoint reached" if done else None,
-            )
-        self._arrived_since_t = None
+            if route_info.state == "ARRIVED":
+                # Pull cleanly to a stop at the waypoint, then release without reversing.
+                if self._arrived_since_t is None:
+                    self._arrived_since_t = t
+                throttle, brake = self._speed_control(speed, 0.0, hard_brake=False, now=t)
+                done = speed <= self.STOP_SPEED_THRESH or (t - self._arrived_since_t) >= self.ARRIVED_HOLD_S
+                return DriveCommand(
+                    state="ARRIVED",
+                    steer=self._smooth_steer(0.0, speed),
+                    throttle=throttle,
+                    brake=brake,
+                    target_speed=0.0,
+                    reason="waypoint reached",
+                    release_reason="waypoint reached" if done else None,
+                )
+            self._arrived_since_t = None
 
-        if route_info.target is None or route_info.heading is None:
-            self._last_steer = 0.0
-            return DriveCommand(state="HOLD", reason="no GPS target", release_reason="GPS route lost")
+            if route_info.target is None or route_info.heading is None:
+                if not allow_no_gps:
+                    self._last_steer = 0.0
+                    return DriveCommand(state="HOLD", reason="no GPS target", release_reason="GPS route lost")
+                heading, bend = 0.0, 0.0
+            else:
+                heading = route_info.heading
+                bend = route_info.bend
 
         # 2. Lateral steering base: prefer YOLOP+GPS fused planned_steer, else pure-pursuit GPS.
-        heading = route_info.heading
-        bend = route_info.bend
         same_sign_bend = (heading * bend) > 0.0
         # Combine same-sign heading + bend so 90-deg turns lift off gas smoothly instead of
         # accelerating mid-intersection when near/far angles split 50/50.
@@ -569,7 +576,7 @@ class DrivingController:
         # launching from standstill), cut gas & disengage safely if pinned at ~0 km/h under high gas.
         if speed >= 4.0:
             self._has_moved = True
-        if self._has_moved and self.state in ("CRUISE", "CREEP", "FOLLOW") and throttle >= 0.30 and speed < 1.5:
+        if check_stuck and self._has_moved and self.state in ("CRUISE", "CREEP", "FOLLOW") and throttle >= 0.30 and speed < 1.5:
             if self._stuck_since_t is None:
                 self._stuck_since_t = t
             elif (t - self._stuck_since_t) >= self.STUCK_TIMEOUT_S:

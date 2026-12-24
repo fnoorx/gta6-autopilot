@@ -1,7 +1,14 @@
 /.venv/
 __pycache__/
-/data/
 /crop_full.png
 /crop_out.png
 /phase1-latency.txt
 /*.pt
+
+# Ignore everything inside data/ except the lightweight auto-playing showcase demo GIFs
+/data/*
+!/data/demos/
+/data/demos/*
+!/data/demos/showcase/
+/data/demos/showcase/*
+!/data/demos/showcase/demo*.gif

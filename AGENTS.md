@@ -61,12 +61,9 @@ support drive profiles from cautious to reckless once core driving is stable.
 
 ## recording and evaluation
 
-- current hdf5 episode fields: `frames`, `controls`, and `t`.
-- frames are 200×66 rgb. controls are steer, throttle, and brake.
-- timestamps use `perf_counter`. capture may repeat the latest frame.
+- current hdf5 episode schema (v2, in `data/episodes/`): `frames` (256×144 rgb), `minimap` (160×96 rgb), `controls` (`[steer, throttle, brake]`), `gps` (`[heading, bend, car_yaw]`), `valid` (uint8 mask for `f10` 5 s discard), and `t` (`perf_counter`).
 - confirm with the user before changing the recording schema.
 - settle the camera, car, crops, and daytime/clear conditions before collecting long sessions or generalizing to night/weather.
-- plan a separate minimap crop before locking the schema.
 - use held-out episodes. compare distance or time between interventions and phantom-brake rate in shadow mode.
 - buffer and save short disengagement clips around manual takeovers for debugging and correction data.
 - use gta footage to evaluate pretrained models before fine-tuning.
