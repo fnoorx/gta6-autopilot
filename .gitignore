@@ -5,10 +5,10 @@ __pycache__/
 /phase1-latency.txt
 /*.pt
 
-# Ignore everything inside data/ except the lightweight auto-playing showcase demo GIFs
+# Ignore everything inside data/ except the lightweight auto-playing showcase demo WebPs
 /data/*
 !/data/demos/
 /data/demos/*
 !/data/demos/showcase/
 /data/demos/showcase/*
-!/data/demos/showcase/demo*.gif
+!/data/demos/showcase/demo*.webp

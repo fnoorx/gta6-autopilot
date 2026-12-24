@@ -12,21 +12,30 @@ very much a wip (still breaks on weird intersections, dark lighting, and chaotic
 
 recorded live at 1.0x real-time straight off the ps5 stream:
 
-### end-to-end neural driving (stop-sign right turn + lane cruise)
-![neural v3 stop-sign right turn](data/demos/showcase/demo1_hero_right_turn.gif)
+### 1. end-to-end neural driving (stop-sign right turn + lane cruise)
+`policy_v3.pt` steering + speed control straight from pixels with the 3d ground ribbon and oled speedo overlaid live.
 
-### cipo safety guardrail & mid-turn curved corridor
-| boxed in between escalade & dump truck (ignores side lanes) | curved corridor bends 90° around turn for crossing traffic |
-| --- | --- |
-| ![cipo boxed in traffic stop and resume](data/demos/showcase/demo2_cipo_traffic.gif) | ![cipo curved corridor mid turn](data/demos/showcase/demo3_cipo_curved_turn.gif) |
+<img src="data/demos/showcase/demo1_hero_right_turn.webp" width="100%" alt="neural v3 stop-sign right turn">
 
-### emergency brake (56 → 6 km/h) & modular yolop baseline
-| t-bone save on crossing pickup + clean resume | modular m4: yolop asphalt, 2l lanes, & minimap `car_yaw` |
-| --- | --- |
-| ![emergency t-bone brake](data/demos/showcase/demo4_emergency_brake.gif) | ![modular yolop lanes and car yaw](data/demos/showcase/demo5_modular_yolop.gif) |
+### 2. real-time emergency brake (56 -> 6 km/h)
+crossing pickup cuts across our lane; yolo + cipo guardrail overrides throttle, hard-brakes before impact, then resumes cleanly.
 
-### offline closed-loop sim (`v1` off-road crash vs `v4` clean pass @ 300 ms lag)
-![vista closed-loop rollout comparison](data/demos/showcase/demo6_vista_closed_loop.gif)
+<img src="data/demos/showcase/demo2_emergency_brake.webp" width="100%" alt="emergency t-bone brake">
+
+### 3. cipo traffic guardrail (boxed in between suv & dump truck)
+holds `STOP_HOLD` for the in-lane car while ignoring adjacent-lane traffic, then creeps forward once the lane opens.
+
+<img src="data/demos/showcase/demo3_cipo_traffic.webp" width="100%" alt="cipo boxed in traffic stop and resume">
+
+### 4. modular m4 baseline (yolop lanes + minimap `car_yaw`)
+no neural driving policy here: 10 hz yolop drivable asphalt (green) + 2l orange lanes paired with minimap `car_yaw`.
+
+<img src="data/demos/showcase/demo4_modular_yolop.webp" width="100%" alt="modular yolop lanes and car yaw">
+
+### 5. offline vista closed-loop sim (`v1` off-road crash vs `v4` clean pass @ 300 ms lag)
+ground-plane perspective warp + calibrated yaw physics + 300 ms lag queue to test steering drift offline without the ps5.
+
+<img src="data/demos/showcase/demo5_vista_closed_loop.webp" width="100%" alt="vista closed-loop rollout comparison">
 
 ---
 
